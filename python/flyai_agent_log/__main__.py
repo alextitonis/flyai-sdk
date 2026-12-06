@@ -2,7 +2,7 @@
 JavaScript package's cli.js.
 
   keygen   [--key agent-key.json] [--force]                make a key file (the seed: keep it secret), print the agent file entry
-  entry    [--key agent-key.json]                         print the "quantum" entry for your ERC-8004 agent file
+  entry    [--key agent-key.json] [--wallets 0x..,0x..]   print the "quantum" entry for your ERC-8004 agent file
   register --agent ID                                     register (or refresh) the agent with fly.ai
   sign     --agent ID --day YYYY-MM-DD --trades FILE [--key ...] [--out signed.json]
            trades: a JSON array of {time, symbol, side, qty, usd, price, tx, tag} (or of ready lines), or JSON lines
@@ -55,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--public-key")
     p.add_argument("--server", default=SERVER)
     p.add_argument("--force", action="store_true")
+    p.add_argument("--wallets", help="other addresses your trades come from, comma-separated (entry, keygen)")
     a = p.parse_args(argv)
 
     def need(name: str):
@@ -74,6 +75,9 @@ def main(argv: list[str] | None = None) -> int:
             lines = read_trades(f.read())
         return sign_day(need("agent"), need("day"), lines, load_key()["secretKey"])
 
+    def wallets():
+        return [w.strip() for w in (a.wallets or "").split(",") if w.strip()] or None
+
     client = Client(a.server)
     try:
         if a.command == "keygen":
@@ -84,9 +88,9 @@ def main(argv: list[str] | None = None) -> int:
             with os.fdopen(fd, "w") as f:
                 f.write(json.dumps({"seed": k["seed"]}) + "\n")
             print(f"key saved to {a.key} (keep it secret). Add this to your agent's registration file:", file=sys.stderr)
-            _out(agent_file_entry(k["publicKey"]))
+            _out(agent_file_entry(k["publicKey"], wallets()))
         elif a.command == "entry":
-            _out(agent_file_entry(load_key()["publicKey"]))
+            _out(agent_file_entry(load_key()["publicKey"], wallets()))
         elif a.command == "register":
             _out(client.register(need("agent")))
         elif a.command == "sign":

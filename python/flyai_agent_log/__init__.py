@@ -64,9 +64,17 @@ def generate_key(seed: str | None = None) -> dict:
     return {"seed": _hex(s), "publicKey": _hex(pk), "secretKey": _hex(sk)}
 
 
-def agent_file_entry(public_key: str) -> dict:
-    """The entry for your agent's registration file (merge it into the JSON your agentURI serves)."""
-    return {"quantum": {"alg": ALG, "publicKey": public_key.lower()}}
+def agent_file_entry(public_key: str, wallets: list[str] | None = None) -> dict:
+    """The entry for your agent's registration file (merge it into the JSON your agentURI serves). `wallets`: other
+    addresses your trades come from (a smart account, a trading wallet): every transaction your log cites must involve
+    your owner, your ERC-8004 agentWallet or one of these, or validators treat the log as citing someone else's trades."""
+    q = {"alg": ALG, "publicKey": public_key.lower()}
+    if wallets:
+        for w in wallets:
+            if not re.fullmatch(r"0x[0-9a-fA-F]{40}", str(w)):
+                raise ValueError(f"not an address: {w}")
+        q["wallets"] = [str(w).lower() for w in wallets]
+    return {"quantum": q}
 
 
 def _field(v) -> str:
@@ -170,10 +178,12 @@ class Client:
         self.server = server.rstrip("/")
         self.timeout = timeout
 
-    def _call(self, path: str, body=None):
+    def _call(self, path: str, body=None, session: str | None = None):
+        headers = {"content-type": "application/json", "user-agent": "flyai-agent-log/" + __version__}
+        if session:
+            headers["x-flyai-session"] = session
         req = urllib.request.Request(self.server + path, method="GET" if body is None else "POST",
-                                     data=None if body is None else json.dumps(body).encode(),
-                                     headers={"content-type": "application/json", "user-agent": "flyai-agent-log/" + __version__})
+                                     data=None if body is None else json.dumps(body).encode(), headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return json.loads(r.read() or b"{}")
@@ -192,8 +202,13 @@ class Client:
         """Send a signed day (from sign_day), once, until the next UTC day ends. Free for 30 days, then a $FLYAI fee per day."""
         return self._call(f"/api/validate/agents/{int(agent_id)}/days", signed)
 
+    def evidence(self, agent_id: int, signed: dict, session: str):
+        """Proof that an agent signed two different logs for one day: proven fraud, its bond goes to the wallet of
+        `session` (a fly.ai sign-in session token)."""
+        return self._call(f"/api/validate/agents/{int(agent_id)}/evidence", signed, session)
+
     def agent(self, agent_id: int):
-        """Your agent: key, free period, fee, recent days and their status."""
+        """Your agent: key, wallets, bond, marks, fee, recent days and their status."""
         return self._call(f"/api/validate/agents/{int(agent_id)}")
 
     def day(self, agent_id: int, day):

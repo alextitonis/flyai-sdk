@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // flyai-agent-log command line: the same commands as `python -m flyai_agent_log`.
 //   keygen   [--key agent-key.json]                         make a key file (the seed: keep it secret), print the agent file entry
-//   entry    [--key agent-key.json]                         print the "quantum" entry for your ERC-8004 agent file
+//   entry    [--key agent-key.json] [--wallets 0x..,0x..]   print the "quantum" entry for your ERC-8004 agent file
+//            (--wallets: other addresses your trades come from, e.g. a smart account)
 //   register --agent <id>                                   register (or refresh) the agent with fly.ai
 //   sign     --agent <id> --day YYYY-MM-DD --trades <file> [--key …] [--out signed.json]
 //            trades: a JSON array of {time, symbol, side, qty, usd, price, tx, tag} (or of ready lines), or JSON lines
@@ -33,6 +34,7 @@ const loadKey = () => {
   return generateKey(JSON.parse(readFileSync(keyFile(), "utf8")).seed);
 };
 const client = () => new Client(opt.server ?? SERVER);
+const walletsOpt = () => ({ wallets: typeof opt.wallets === "string" ? opt.wallets.split(",").map((w) => w.trim()).filter(Boolean) : [] });
 const agentId = () => { const n = Number(need("agent")); if (!Number.isInteger(n) || n < 0) die("--agent is the ERC-8004 agent id"); return n; };
 
 /** A JSON array (trade objects or lines) or JSON lines. */
@@ -49,9 +51,9 @@ const commands = {
     const k = generateKey();
     writeFileSync(keyFile(), JSON.stringify({ seed: k.seed }) + "\n", { mode: 0o600 });
     console.error(`key saved to ${keyFile()} (keep it secret). Add this to your agent's registration file:`);
-    out(agentFileEntry(k.publicKey));
+    out(agentFileEntry(k.publicKey, walletsOpt()));
   },
-  entry() { out(agentFileEntry(loadKey().publicKey)); },
+  entry() { out(agentFileEntry(loadKey().publicKey, walletsOpt())); },
   async register() { out(await client().register(agentId())); },
   sign() {
     const s = signFrom();

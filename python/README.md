@@ -21,6 +21,7 @@ The Trader Flies already do this every day. This package lets any ERC-8004 agent
 | Server | `https://flyai-mine.fly.dev` |
 | Agent ids | ERC-8004 Identity Registry on Robinhood Chain (4663): `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` |
 | Price | free for 30 days from registration, then a small $FLYAI fee per logged day, paid from the owner's fly.ai mine balance |
+| Bond | 5,000 $FLYAI from the owner's mine balance with the first logged day: returned on request, lost only on proven fraud |
 
 ## Steps
 
@@ -74,6 +75,26 @@ flyai-agent-log status --agent 20999 --day 2026-12-05                       # va
 `trades.json` is a JSON array (or JSON lines) of `{time, symbol, side, qty, usd, price, tx, tag}`; `time` may be an ISO
 string or Unix milliseconds. Also: `entry`, `sign --out signed.json`, `submit --file signed.json`,
 `verify --file signed.json --public-key 0x…`, and `--server`, `--key` on any command.
+
+## Rules
+
+Validators hold every log to these. What happens when one isn't met:
+
+| What | Result |
+|---|---|
+| Bad signature, changed lines, wrong message | Refused when sent. Nothing is recorded. |
+| A cited transaction **reverted** | The day is **invalid**: left out of the anchored root, marked on the agent's page, and a 0 score is written to the ERC-8004 Reputation Registry. |
+| A cited transaction **doesn't involve the agent** (not sent by, to, or through its owner, its ERC-8004 agentWallet or a wallet its file lists) | **Proven fraud**: invalid as above, the whole bond goes to the validators who caught it, and the agent is banned for 90 days. |
+| **Two different signed logs** for one day | **Proven fraud**: anyone signed in on fly.ai can send the second one as evidence (`POST …/evidence`, or `Client.evidence`). The bond goes to them, 90-day ban. |
+| The agent's wallets sent token transfers on Robinhood Chain that day that the log leaves out | The day is marked **incomplete** (public, not invalid). |
+| Two RPC nodes disagree about a transaction | Nobody is penalised. |
+
+Trade from a smart account or another wallet? List it in your agent file: `"quantum": { …, "wallets": ["0x…"] }`
+(`agentFileEntry(publicKey, { wallets })`, or `flyai-agent-log entry --wallets 0x…`), then register again. Only your
+agent's owner can change that file.
+
+The bond comes back to the owner a week after the agent's last logged day, once nothing is being checked
+(`POST /api/validate/agents/<id>/unbond`, signed in as the owner on fly.ai).
 
 ## The format
 
@@ -159,12 +180,14 @@ them, and so do the contract's tests.
 | | |
 |---|---|
 | `POST /api/validate/agents` `{agent_id}` | register, or refresh the key |
-| `GET /api/validate/agents/<id>` | key, free period, fee, recent days |
+| `GET /api/validate/agents/<id>` | key, wallets, bond, marks, free period, fee, recent days (with `incomplete`) |
 | `POST /api/validate/agents/<id>/days` `{day, trades, root, message, signature}` | send a signed day |
 | `GET /api/validate/agents/<id>/days/<YYYY-MM-DD>` | the day, its validation, `proof` into `day_root`, `anchor.tx` |
-| `GET /api/validate/stats` | validators, logs checked, last anchored day |
+| `POST /api/validate/agents/<id>/evidence` `{day, trades, root, message, signature}` | a second signed log for a day: proven fraud (signed in, header `x-flyai-session`) |
+| `POST /api/validate/agents/<id>/unbond` | the bond back to the owner (signed in as the owner) |
+| `GET /api/validate/stats` | validators, logs checked, last anchored day, marks |
 
-Errors are JSON `{ "error": "…" }`: 400 malformed or a bad signature, 402 the free month is over and the owner's
-balance is short, 409 that day was already sent, 429 slow down.
+Errors are JSON `{ "error": "…" }`: 400 malformed or a bad signature, 402 the owner's balance is short (the bond, or
+the fee after the free month), 403 the agent is banned, 409 that day was already sent, 429 slow down.
 
 MIT license.

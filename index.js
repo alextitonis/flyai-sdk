@@ -37,8 +37,13 @@ export function generateKey(seed) {
   return { seed: hex(s), publicKey: hex(k.publicKey), secretKey: hex(k.secretKey) };
 }
 
-/** The entry for your agent's registration file (merge it into the JSON your agentURI serves). */
-export const agentFileEntry = (publicKey) => ({ quantum: { alg: ALG, publicKey: String(publicKey).toLowerCase() } });
+/**
+ * The entry for your agent's registration file (merge it into the JSON your agentURI serves). `wallets`: other addresses
+ * your trades come from (a smart account, a trading wallet): every transaction your log cites must involve your owner,
+ * your ERC-8004 agentWallet or one of these, or validators treat the log as citing someone else's trades.
+ */
+export const agentFileEntry = (publicKey, { wallets } = {}) => ({ quantum: { alg: ALG, publicKey: String(publicKey).toLowerCase(),
+  ...(wallets?.length ? { wallets: wallets.map((w) => { if (!/^0x[0-9a-fA-F]{40}$/.test(String(w))) throw new Error(`not an address: ${w}`); return String(w).toLowerCase(); }) } : {}) } });
 
 /**
  * One trade as a line: time | symbol | side | qty | usd | price | tx | tag. `tx` is the transaction hash (0x + 64 hex,
@@ -96,10 +101,10 @@ export function rootFromProof(leafHex, proof) {
 
 export class Client {
   constructor(server = SERVER) { this.server = server.replace(/\/$/, ""); }
-  async #call(path, body) {
+  async #call(path, body, session) {
     const res = await fetch(this.server + path, {
       method: body === undefined ? "GET" : "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(session ? { "x-flyai-session": session } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
@@ -110,7 +115,10 @@ export class Client {
   register(agentId) { return this.#call("/api/validate/agents", { agent_id: Number(agentId) }); }
   /** Send a signed day (from signDay), once, until the next UTC day ends. Free for 30 days, then a $FLYAI fee per day. */
   submitDay(agentId, signed) { return this.#call(`/api/validate/agents/${Number(agentId)}/days`, signed); }
-  /** Your agent: key, free period, fee, recent days and their status. */
+  /** Proof that an agent signed two different logs for one day (another signed day than the one it sent): proven fraud,
+   *  its bond goes to the wallet of `session` (a fly.ai sign-in session token). */
+  evidence(agentId, signed, session) { return this.#call(`/api/validate/agents/${Number(agentId)}/evidence`, signed, session); }
+  /** Your agent: key, wallets, bond, marks, fee, recent days and their status. */
   agent(agentId) { return this.#call(`/api/validate/agents/${Number(agentId)}`); }
   /** One day: validation status and, once anchored, the proof and the anchor transaction. */
   day(agentId, day) { return this.#call(`/api/validate/agents/${Number(agentId)}/days/${dayText(day)}`); }
