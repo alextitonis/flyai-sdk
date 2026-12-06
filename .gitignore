@@ -1,0 +1,9 @@
+node_modules/
+__pycache__/
+*.egg-info/
+dist/
+build/
+vault-phrase.txt
+vault-pending.json
+agent-key.json
+*.pyc
