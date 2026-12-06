@@ -25,8 +25,9 @@ from dilithium_py.ml_dsa import ML_DSA_65
 __all__ = [
     "ALG", "SERVER", "CHAIN_ID", "IDENTITY_REGISTRY", "generate_key", "agent_file_entry", "trade_line", "merkle_root",
     "day_message", "sign_day", "verify_day", "root_from_proof", "Client", "ApiError",
+    "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 ALG = "ML-DSA-65"
 SERVER = "https://flyai-mine.fly.dev"
@@ -167,6 +168,120 @@ def root_from_proof(leaf: str, proof: list[dict]) -> str:
     return _hex(h)
 
 
+# ---- checking any log yourself (2026-12-06): pull a signed day from fly.ai and verify every step locally ----
+
+ANCHORS = {
+    "flies": "0xD73082220034a009f51408d902bb0De7416644E1",      # FlyLogRoots: the Trader Flies' daily root
+    "validated": "0x934410886BAd7F8060813b42153EAE6914539c30",  # FlyLogRootsV2: the validators' root (flies + agents)
+}
+RPC = "https://rpc.mainnet.chain.robinhood.com"
+
+
+def fly_message(fly: int, day: str, trades: int, root: str) -> str:
+    """The exact text a Trader Fly's key signs for a day."""
+    return json.dumps({"v": 1, "kind": "fly.ai trade log", "fly": int(fly), "day": day, "trades": trades, "root": root},
+                      separators=(",", ":"), ensure_ascii=False)
+
+
+def _get_json(url: str, body=None, timeout: float = 30):
+    req = urllib.request.Request(url, method="GET" if body is None else "POST", headers={"content-type": "application/json", "user-agent": "flyai-agent-log/" + __version__},
+                                 data=None if body is None else json.dumps(body).encode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error", str(e))
+        except Exception:
+            msg = str(e)
+        raise ApiError(e.code, msg) from None
+
+
+def fetch_log(day, fly: int | None = None, agent: int | None = None, server: str = SERVER) -> dict:
+    """A signed day as fly.ai publishes it: lines, message, signature, key, validation, proof and Bitcoin stamp."""
+    path = f"fly/{int(fly)}" if fly is not None else f"agents/{int(agent)}"
+    return _get_json(f"{server.rstrip('/')}/api/validate/{path}/days/{_day_text(day)}")
+
+
+def _root_on_chain(contract: str, day: str, rpc: str) -> str:
+    unix = round(datetime.fromisoformat(day + "T00:00:00+00:00").timestamp() / 86400)
+    data = "0x" + _k(b"rootOf(uint32)")[:4].hex() + format(unix, "064x")
+    r = _get_json(rpc, {"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": contract, "data": data}, "latest"]})
+    if r.get("error") or not isinstance(r.get("result"), str):
+        raise RuntimeError("rootOf read failed")
+    return "0x" + r["result"][2:66]
+
+
+def check_log(log: dict, rpc: str = RPC, on_chain: bool = True) -> dict:
+    """Checks a log step by step on this machine. Each check: {id, ok: True | False | None (not decided yet), detail};
+    ok overall = no check failed. Same checks as the JavaScript package's checkLog."""
+    checks = []
+
+    def add(i, ok, detail):
+        checks.append({"id": i, "ok": ok, "detail": detail})
+
+    is_fly = log.get("fly") is not None
+    try:
+        sig_ok = bool(ML_DSA_65.verify(_unhex(log["public_key"]), log["message"].encode(), _unhex(log["signature"])))
+    except Exception:
+        sig_ok = False
+    add("signature", sig_ok, "ML-DSA-65 signature verifies with the published key" if sig_ok else "the signature does not match this message and key")
+    n = len(log["trades"])
+    canonical = fly_message(log["fly"], log["day"], n, log["root"]) if is_fly else day_message(log["agent"], log["day"], n, log["root"])
+    who = f"fly #{log['fly']}" if is_fly else f"agent {log['agent']}"
+    add("message", log["message"] == canonical, f"signed text names {who}, {log['day']}, {n} trades and the root"
+        if log["message"] == canonical else "the signed text doesn't match this log's id, day, count or root")
+    computed = merkle_root(log["trades"])
+    add("lines", computed == log["root"], "the trade lines hash to the signed root" if computed == log["root"] else f"the trade lines hash to {computed}, not the signed root")
+    day_root = log.get("day_root")
+    proof_root = root_from_proof(_hex(_leaf(log["message"].encode())), log["proof"]) if day_root and isinstance(log.get("proof"), list) else None
+    add("proof", (proof_root == day_root) if day_root else None, "the day's root isn't made yet" if not day_root else
+        "the Merkle proof leads from this log to the day's root" if proof_root == day_root else "the proof doesn't lead to the day's root")
+    v = log.get("validation") or {}
+    st = v.get("status")
+    add("validators", True if st == "valid" else False if st == "invalid" else None,
+        f"{v.get('said_valid', 0)} of {v.get('verdicts', 0)} validators and the server found it valid" if st == "valid"
+        else f"invalid: {v.get('reason')}" if st == "invalid" else "still being checked")
+    if on_chain and day_root:
+        for name, contract in ([("flies", ANCHORS["flies"]), ("validated", ANCHORS["validated"])] if is_fly else [("validated", ANCHORS["validated"])]):
+            label = "FlyLogRoots" if name == "flies" else "FlyLogRootsV2"
+            try:
+                r = _root_on_chain(contract, log["day"], rpc)
+                zero = int(r, 16) == 0
+                add(f"chain:{name}", None if zero else r == day_root, f"{label} has no root for {log['day']} yet" if zero
+                    else f"{label} on Robinhood Chain holds this day root" if r == day_root else f"the chain holds another root ({r})")
+            except Exception:
+                add(f"chain:{name}", None, "couldn't read Robinhood Chain")
+    b = log.get("bitcoin")
+    add("bitcoin", True if b and b.get("status") == "bitcoin" else None,
+        f"timestamped in Bitcoin block {b['height']}" if b and b.get("status") == "bitcoin" else "Bitcoin timestamp pending" if b else "no Bitcoin timestamp yet")
+    return {"ok": not any(c["ok"] is False for c in checks), "checks": checks}
+
+
+def tamper(log: dict, how: str = "trade") -> dict:
+    """A wrong copy, to see the checks fail: "trade" changes one trade line, "signature" flips one byte of the
+    signature, "root" swaps the root in the signed text."""
+    c = json.loads(json.dumps(log))
+    if how == "trade" and c["trades"]:
+        f = c["trades"][0].split("|")
+        try:
+            usd = float(f[4] or 0)
+        except ValueError:
+            usd = 0
+        f[4] = _field(usd * 10 + 1)
+        c["trades"][0] = "|".join(f)
+    elif how == "signature":
+        s = c["signature"][2:]
+        c["signature"] = "0x" + s[:40] + format(int(s[40], 16) ^ 1, "x") + s[41:]
+    elif how == "root":
+        fake = "0x" + "11" * 32
+        c["message"] = c["message"].replace(c["root"], fake)
+        c["root"] = fake
+    else:
+        c["trades"] = []
+    return c
+
+
 class ApiError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -206,6 +321,10 @@ class Client:
         """Proof that an agent signed two different logs for one day: proven fraud, its bond goes to the wallet of
         `session` (a fly.ai sign-in session token)."""
         return self._call(f"/api/validate/agents/{int(agent_id)}/evidence", signed, session)
+
+    def log(self, day, fly: int | None = None, agent: int | None = None) -> dict:
+        """Pull a signed day (fly or agent) to check it yourself: Client().log("2026-12-04", fly=615)."""
+        return fetch_log(day, fly=fly, agent=agent, server=self.server)
 
     def agent(self, agent_id: int):
         """Your agent: key, wallets, bond, marks, fee, recent days and their status."""

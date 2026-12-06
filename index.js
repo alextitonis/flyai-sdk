@@ -99,6 +99,101 @@ export function rootFromProof(leafHex, proof) {
   return hex(h);
 }
 
+const leaf_ = leaf;
+// ---- checking any log yourself (2026-12-06): pull a signed day from fly.ai and verify every step locally ----
+
+/** Where each kind of day root is anchored on Robinhood Chain (rootOf(unix day)). */
+export const ANCHORS = {
+  flies: "0xD73082220034a009f51408d902bb0De7416644E1",      // FlyLogRoots: the Trader Flies' daily root
+  validated: "0x934410886BAd7F8060813b42153EAE6914539c30",  // FlyLogRootsV2: the validators' root (flies + agents)
+};
+export const RPC = "https://rpc.mainnet.chain.robinhood.com";
+
+/** The exact text a Trader Fly's key signs for a day. */
+export const flyMessage = (fly, day, trades, root) => JSON.stringify({ v: 1, kind: "fly.ai trade log", fly: Number(fly), day, trades, root });
+
+/** A signed day as fly.ai publishes it: the lines, message, signature, key, validation, proof and Bitcoin stamp. */
+export async function fetchLog({ fly, agent, day, server = SERVER }) {
+  const path = fly != null ? `fly/${Number(fly)}` : `agents/${Number(agent)}`;
+  const res = await fetch(`${server.replace(/\/$/, "")}/api/validate/${path}/days/${dayText(day)}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.error ?? `HTTP ${res.status}`), { status: res.status });
+  return data;
+}
+
+async function rootOnChain(contract, day, rpc) {
+  const unix = Math.round(Date.parse(`${day}T00:00:00Z`) / 86_400_000);
+  const data = "0x" + hex(keccak_256(utf8("rootOf(uint32)"))).slice(2, 10) + unix.toString(16).padStart(64, "0");
+  const r = await fetch(rpc, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_call", params: [{ to: contract, data }, "latest"] }) });
+  const j = await r.json();
+  if (j.error || typeof j.result !== "string") throw new Error("rootOf read failed");
+  return "0x" + j.result.slice(2, 66);
+}
+
+/**
+ * Checks a log step by step, on this machine. Each check: { id, ok: true | false | null (not decided yet, e.g. not
+ * anchored yet), detail }. ok overall = no check failed. The signature, message, lines and proof are pure maths; the
+ * on-chain root is read from Robinhood Chain; validators and Bitcoin are reported as published (`ots verify` checks
+ * the Bitcoin proof independently).
+ */
+export async function checkLog(log, { rpc = RPC, onChain = true } = {}) {
+  const checks = [];
+  const add = (id, ok, detail) => checks.push({ id, ok, detail });
+  const isFly = log.fly != null;
+  let sigOk = false;
+  try { sigOk = ml_dsa65.verify(unhex(log.signature), utf8(log.message), unhex(log.public_key)); } catch { /* malformed */ }
+  add("signature", sigOk, sigOk ? "ML-DSA-65 signature verifies with the published key" : "the signature does not match this message and key");
+  const canonical = isFly ? flyMessage(log.fly, log.day, log.trades.length, log.root) : dayMessage(log.agent, log.day, log.trades.length, log.root);
+  add("message", log.message === canonical, log.message === canonical
+    ? `signed text names ${isFly ? `fly #${log.fly}` : `agent ${log.agent}`}, ${log.day}, ${log.trades.length} trades and the root`
+    : "the signed text doesn't match this log's id, day, count or root");
+  const computed = merkleRoot(log.trades);
+  add("lines", computed === log.root, computed === log.root ? "the trade lines hash to the signed root" : `the trade lines hash to ${computed}, not the signed root`);
+  const leaf = hex(leaf_(utf8(log.message)));
+  const proofRoot = log.day_root && Array.isArray(log.proof) ? rootFromProof(leaf, log.proof) : null;
+  add("proof", log.day_root ? proofRoot === log.day_root : null,
+    !log.day_root ? "the day's root isn't made yet" : proofRoot === log.day_root ? "the Merkle proof leads from this log to the day's root" : "the proof doesn't lead to the day's root");
+  const v = log.validation ?? {};
+  add("validators", v.status === "valid" ? true : v.status === "invalid" ? false : null,
+    v.status === "valid" ? `${v.said_valid ?? 0} of ${v.verdicts ?? 0} validators and the server found it valid` : v.status === "invalid" ? `invalid: ${v.reason}` : "still being checked");
+  if (onChain && log.day_root) {
+    for (const [name, contract] of isFly ? [["flies", ANCHORS.flies], ["validated", ANCHORS.validated]] : [["validated", ANCHORS.validated]]) {
+      try {
+        const r = await rootOnChain(contract, log.day, rpc);
+        const zero = /^0x0+$/.test(r);
+        add(`chain:${name}`, zero ? null : r === log.day_root,
+          zero ? `${name === "flies" ? "FlyLogRoots" : "FlyLogRootsV2"} has no root for ${log.day} yet` : r === log.day_root
+            ? `${name === "flies" ? "FlyLogRoots" : "FlyLogRootsV2"} on Robinhood Chain holds this day root` : `the chain holds another root (${r})`);
+      } catch { add(`chain:${name}`, null, "couldn't read Robinhood Chain"); }
+    }
+  }
+  const b = log.bitcoin;
+  add("bitcoin", b?.status === "bitcoin" ? true : null, b?.status === "bitcoin" ? `timestamped in Bitcoin block ${b.height}` : b ? "Bitcoin timestamp pending" : "no Bitcoin timestamp yet");
+  return { ok: !checks.some((c) => c.ok === false), checks };
+}
+
+/**
+ * A wrong copy of a log, to see the checks fail: "trade" changes one trade line (the lines no longer hash to the
+ * signed root), "signature" flips one byte of the signature, "root" swaps the root in the signed text (the signature
+ * no longer matches).
+ */
+export function tamper(log, how = "trade") {
+  const c = JSON.parse(JSON.stringify(log));
+  if (how === "trade" && c.trades.length) {
+    const f = c.trades[0].split("|");
+    f[4] = String((Number(f[4]) || 0) * 10 + 1);           // the usd amount, inflated
+    c.trades[0] = f.join("|");
+  } else if (how === "signature") {
+    const s = c.signature.slice(2), i = 40;
+    c.signature = "0x" + s.slice(0, i) + ((parseInt(s[i], 16) ^ 1).toString(16)) + s.slice(i + 1);
+  } else if (how === "root") {
+    const fake = "0x" + "11".repeat(32);
+    c.message = c.message.replace(c.root, fake); c.root = fake;
+  } else c.trades = [];
+  return c;
+}
+
 export class Client {
   constructor(server = SERVER) { this.server = server.replace(/\/$/, ""); }
   async #call(path, body, session) {
@@ -118,6 +213,8 @@ export class Client {
   /** Proof that an agent signed two different logs for one day (another signed day than the one it sent): proven fraud,
    *  its bond goes to the wallet of `session` (a fly.ai sign-in session token). */
   evidence(agentId, signed, session) { return this.#call(`/api/validate/agents/${Number(agentId)}/evidence`, signed, session); }
+  /** Pull a signed day (fly or agent) to check it yourself: fly.log({ fly: 615, day: "2026-12-04" }). */
+  log(q) { return fetchLog({ ...q, server: this.server }); }
   /** Your agent: key, wallets, bond, marks, fee, recent days and their status. */
   agent(agentId) { return this.#call(`/api/validate/agents/${Number(agentId)}`); }
   /** One day: validation status and, once anchored, the proof and the anchor transaction. */

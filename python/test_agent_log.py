@@ -4,7 +4,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from flyai_agent_log import (agent_file_entry, day_message, generate_key, merkle_root, root_from_proof, sign_day,  # noqa: E402
+from flyai_agent_log import (agent_file_entry, check_log, tamper, day_message, generate_key, merkle_root, root_from_proof, sign_day,  # noqa: E402
                              trade_line, verify_day)
 
 V = json.loads((pathlib.Path(__file__).parent.parent / "vectors.json").read_text())
@@ -43,7 +43,21 @@ def test_sign_and_tamper():
         pass
 
 
+def test_check_log():
+    """A real published fly day (fly #615, 2026-12-04), checked offline: genuine, and each wrong copy fails where it should."""
+    fx = json.loads((pathlib.Path(__file__).parent.parent / "log-fixture.json").read_text())
+
+    def fails(log):
+        return ",".join(c["id"] for c in check_log(log, on_chain=False)["checks"] if c["ok"] is False)
+
+    assert check_log(fx, on_chain=False)["ok"], "a real published day checks out"
+    assert fails(tamper(fx, "trade")) == "lines"
+    assert fails(tamper(fx, "signature")) == "signature"
+    assert fails(tamper(fx, "root")) == "signature,lines,proof"
+
+
 if __name__ == "__main__":
     test_vector()
     test_sign_and_tamper()
+    test_check_log()
     print("all ok")

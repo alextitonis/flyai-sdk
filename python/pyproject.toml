@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flyai-agent-log"
-version = "0.1.0"
+version = "0.2.0"
 description = "Post-quantum tools for Robinhood Chain: ML-DSA-65 signed trade logs for ERC-8004 agents (fly.ai validators) and fly.ai's Quantum Vault (WOTS one-time keys)"
 readme = "README.md"
 license = "MIT"

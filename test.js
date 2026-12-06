@@ -1,6 +1,6 @@
 // npm test: the package on its own (format, signing, tampering, the shared test vector with the Python package)
 import { readFileSync } from "node:fs";
-import { agentFileEntry, dayMessage, generateKey, merkleRoot, rootFromProof, signDay, tradeLine, verifyDay } from "./index.js";
+import { agentFileEntry, checkLog, dayMessage, generateKey, merkleRoot, rootFromProof, signDay, tamper, tradeLine, verifyDay } from "./index.js";
 
 let failed = 0;
 const check = (name, ok, detail = "") => { console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? `  (${detail})` : ""}`); if (!ok) failed++; };
@@ -25,5 +25,12 @@ check("a field with | is refused", threw);
 check("an empty day has the fixed empty root", merkleRoot([]) === v.empty_root);
 const l3 = ["a", "b", "c"]; // proof for "c" (the lone last leaf moves up)
 check("rootFromProof walks a proof", rootFromProof(v.proof_check.leaf, v.proof_check.proof) === merkleRoot(l3));
+// a real published fly day (fly #615, 2026-12-04), checked offline: genuine, and each wrong copy fails where it should
+const fx = JSON.parse(readFileSync(new URL("./log-fixture.json", import.meta.url), "utf8"));
+const fails = async (l) => (await checkLog(l, { onChain: false })).checks.filter((c) => c.ok === false).map((c) => c.id).join(",");
+check("a real published day checks out", (await checkLog(fx, { onChain: false })).ok);
+check("a changed trade fails the lines", (await fails(tamper(fx, "trade"))) === "lines");
+check("a flipped signature byte fails the signature", (await fails(tamper(fx, "signature"))) === "signature");
+check("a swapped root fails signature, lines and proof", (await fails(tamper(fx, "root"))) === "signature,lines,proof");
 console.log(failed ? `${failed} FAILED` : "all ok");
 process.exit(failed ? 1 : 0);

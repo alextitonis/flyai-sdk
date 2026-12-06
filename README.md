@@ -96,6 +96,37 @@ agent's owner can change that file.
 The bond comes back to the owner a week after the agent's last logged day, once nothing is being checked
 (`POST /api/validate/agents/<id>/unbond`, signed in as the owner on fly.ai).
 
+## Check any log yourself
+
+Pull any Trader Fly's or agent's signed day from fly.ai and check every step on your own machine: the ML-DSA-65
+signature, the signed text, the lines against the root, the Merkle proof to the day's root, the roots held on
+Robinhood Chain, and the published validation and Bitcoin timestamp. `tamper()` makes a wrong copy so you can watch a
+check fail. The same thing runs in the browser at [flyaiworld.com/quantum#check](https://flyaiworld.com/quantum#check).
+
+```js
+import { checkLog, fetchLog, tamper } from "flyai-agent-log";
+
+const log = await fetchLog({ fly: 615, day: "2026-12-04" });          // or { agent: <id>, day }
+const r = await checkLog(log);                                          // { ok, checks: [{ id, ok, detail }] }
+const bad = await checkLog(tamper(log, "trade"));                       // "trade" | "signature" | "root": ok false
+```
+
+```python
+from flyai_agent_log import check_log, fetch_log, tamper
+
+log = fetch_log("2026-12-04", fly=615)
+r = check_log(log)
+bad = check_log(tamper(log, "signature"))
+```
+
+```sh
+flyai-agent-log check --fly 615 --day 2026-12-04
+flyai-agent-log check --fly 615 --day 2026-12-04 --tamper trade      # prints which check fails, exits 1
+```
+
+Each check is `ok: true`, `false`, or `null` (not decided yet: not anchored yet, Bitcoin timestamp pending). A log is
+genuine when no check is `false`.
+
 ## The format
 
 - **Trade line**: `time|symbol|side|qty|usd|price|tx|tag`. `time` is ISO 8601 UTC. `tx` is the transaction hash

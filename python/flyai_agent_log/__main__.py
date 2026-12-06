@@ -10,6 +10,7 @@ JavaScript package's cli.js.
   send     --agent ID --day ... --trades ...              sign and submit in one go
   status   --agent ID [--day YYYY-MM-DD]                  the agent, or one day with its proof
   verify   --agent ID --file signed.json --public-key 0x...   check a signed day offline
+  check    (--fly N | --agent ID) --day YYYY-MM-DD [--tamper trade|signature|root]   pull a published day and check every step
 Common: --server URL (default https://flyai-mine.fly.dev)
 Quantum Vault: `flyai-agent-log vault <command>` (see vault_cli.py)
 """
@@ -20,7 +21,7 @@ import json
 import os
 import sys
 
-from . import SERVER, ApiError, Client, agent_file_entry, generate_key, sign_day, trade_line, verify_day
+from . import SERVER, ApiError, Client, agent_file_entry, check_log, fetch_log, generate_key, sign_day, tamper, trade_line, verify_day
 
 
 def read_trades(text: str) -> list[str]:
@@ -45,9 +46,11 @@ def main(argv: list[str] | None = None) -> int:
         from .vault_cli import main as vault_main
         return vault_main(argv[1:])
     p = argparse.ArgumentParser(prog="flyai-agent-log", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["keygen", "entry", "register", "sign", "submit", "send", "status", "verify", "vault"])
+    p.add_argument("command", choices=["keygen", "entry", "register", "sign", "submit", "send", "status", "verify", "check", "vault"])
     p.add_argument("--key", default="agent-key.json")
     p.add_argument("--agent", type=int)
+    p.add_argument("--fly", type=int)
+    p.add_argument("--tamper", nargs="?", const="trade", choices=["trade", "signature", "root"])
     p.add_argument("--day")
     p.add_argument("--trades")
     p.add_argument("--file")
@@ -108,6 +111,16 @@ def main(argv: list[str] | None = None) -> int:
             _out(client.submit_day(need("agent"), sign_from()))
         elif a.command == "status":
             _out(client.day(need("agent"), a.day) if a.day else client.agent(need("agent")))
+        elif a.command == "check":
+            log = fetch_log(need("day"), fly=a.fly, agent=None if a.fly is not None else need("agent"), server=a.server)
+            if a.tamper:
+                log = tamper(log, a.tamper)
+                print(f"checking a tampered copy ({a.tamper})", file=sys.stderr)
+            r = check_log(log)
+            for c in r["checks"]:
+                print(f"{'ok  ' if c['ok'] is True else 'FAIL' if c['ok'] is False else '... '} {c['id']:<16} {c['detail']}")
+            print("valid" if r["ok"] else "INVALID")
+            return 0 if r["ok"] else 1
         elif a.command == "verify":
             with open(need("file"), encoding="utf-8") as f:
                 ok = verify_day(json.load(f), need("agent"), need("public-key"))

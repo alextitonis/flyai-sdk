@@ -17,9 +17,21 @@ export declare function signDay(a: { agentId: number; day: string | Date; lines:
 export declare function verifyDay(signed: SignedDay, agentId: number, publicKey: string): boolean;
 export declare function rootFromProof(leaf: string, proof: ProofStep[]): string;
 
+export declare const ANCHORS: { flies: string; validated: string };
+export declare const RPC: string;
+export interface PublishedLog extends SignedDay { fly?: number; agent?: number; public_key: string; leaf: string; wallets?: string[];
+  validation: { status: string; reason: string | null; verdicts: number; said_valid: number; incomplete: unknown };
+  day_root: string | null; proof: ProofStep[] | null; in_day: boolean; bitcoin: { status: string; height: number | null; ots: string; file: string } | null; anchor: unknown }
+export interface Check { id: string; ok: boolean | null; detail: string }
+export declare function flyMessage(fly: number, day: string, trades: number, root: string): string;
+export declare function fetchLog(q: { fly?: number; agent?: number; day: string | Date; server?: string }): Promise<PublishedLog>;
+export declare function checkLog(log: PublishedLog, opts?: { rpc?: string; onChain?: boolean }): Promise<{ ok: boolean; checks: Check[] }>;
+export declare function tamper(log: PublishedLog, how?: "trade" | "signature" | "root"): PublishedLog;
+
 export declare class Client {
   constructor(server?: string);
   register(agentId: number): Promise<any>;
+  log(q: { fly?: number; agent?: number; day: string | Date }): Promise<PublishedLog>;
   /** Proof that an agent signed two different logs for one day: its bond goes to your signed-in wallet. */
   evidence(agentId: number, signed: SignedDay, session: string): Promise<any>;
   submitDay(agentId: number, signed: SignedDay): Promise<{ status: string; day: string; leaf: string; fee_wei: string }>;

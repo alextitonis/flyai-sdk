@@ -10,10 +10,11 @@
 //   send     --agent <id> --day … --trades …                sign and submit in one go
 //   status   --agent <id> [--day YYYY-MM-DD]                the agent, or one day with its proof
 //   verify   --agent <id> --file signed.json --public-key 0x…   check a signed day offline
+//   check    (--fly <n> | --agent <id>) --day YYYY-MM-DD [--tamper trade|signature|root]   pull a published day and check every step
 // Common: --server <url> (default https://flyai-mine.fly.dev)
 // Quantum Vault: `flyai-agent-log vault <command>` (see vault-cli.js)
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { Client, SERVER, agentFileEntry, generateKey, signDay, tradeLine, verifyDay } from "./index.js";
+import { Client, SERVER, agentFileEntry, checkLog, fetchLog, generateKey, signDay, tamper, tradeLine, verifyDay } from "./index.js";
 
 const [cmd, ...rest] = process.argv.slice(2);
 if (cmd === "vault") {
@@ -63,6 +64,15 @@ const commands = {
   async submit() { out(await client().submitDay(agentId(), JSON.parse(readFileSync(need("file"), "utf8")))); },
   async send() { out(await client().submitDay(agentId(), signFrom())); },
   async status() { out(opt.day ? await client().day(agentId(), opt.day) : await client().agent(agentId())); },
+  async check() {
+    const q = opt.fly !== undefined ? { fly: Number(need("fly")) } : { agent: agentId() };
+    let log = await fetchLog({ ...q, day: need("day"), server: opt.server ?? SERVER });
+    if (opt.tamper) { log = tamper(log, opt.tamper === true ? "trade" : opt.tamper); console.error(`checking a tampered copy (${opt.tamper === true ? "trade" : opt.tamper})`); }
+    const r = await checkLog(log);
+    for (const c of r.checks) console.log(`${c.ok === true ? "ok  " : c.ok === false ? "FAIL" : "... "} ${c.id.padEnd(16)} ${c.detail}`);
+    console.log(r.ok ? "valid" : "INVALID");
+    process.exit(r.ok ? 0 : 1);
+  },
   verify() {
     const ok = verifyDay(JSON.parse(readFileSync(need("file"), "utf8")), agentId(), need("public-key"));
     out(ok ? "valid" : "INVALID");
@@ -71,5 +81,5 @@ const commands = {
 };
 
 const run = commands[cmd];
-if (!run) die("commands: keygen, entry, register, sign, submit, send, status, verify, vault (see the top of cli.js)");
+if (!run) die("commands: keygen, entry, register, sign, submit, send, status, verify, check, vault (see the top of cli.js)");
 Promise.resolve(run()).catch((e) => die(`error${e.status ? ` ${e.status}` : ""}: ${e.message}`));
