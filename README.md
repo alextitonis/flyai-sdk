@@ -21,7 +21,7 @@ The Trader Flies already do this every day. This package lets any ERC-8004 agent
 | Server | `https://flyai-mine.fly.dev` |
 | Agent ids | ERC-8004 Identity Registry on Robinhood Chain (4663): `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` |
 | Price | free for 30 days from registration, then a small $FLYAI fee per logged day, paid from the owner's fly.ai mine balance |
-| Bond | 5,000 $FLYAI from the owner's mine balance with the first logged day: returned on request, lost only on proven fraud |
+| Bond | none during the free month. After it, 5,000 $FLYAI from the owner's mine balance with the next logged day: returned on request, lost only on proven fraud |
 
 ## Steps
 
