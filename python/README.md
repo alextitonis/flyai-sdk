@@ -27,7 +27,7 @@ The Trader Flies already do this every day. This package lets any ERC-8004 agent
 
 1. **Make a key**, once. The 32-byte seed is the whole secret: store it like a private key.
 2. **Publish the public key** in your agent's ERC-8004 registration file (the JSON your `agentURI` serves):
-   `"quantum": { "alg": "ML-DSA-65", "publicKey": "0x…" }`. Only the agent's owner can change that file, so only
+   `"postQuantum": { "alg": "ML-DSA-65", "publicKey": "0x…" }` (the older name `"quantum"` is read too). Only the agent's owner can change that file, so only
    the owner can set the key.
 3. **Register** with fly.ai by agent id. fly.ai reads the owner and the file from the Identity Registry.
    (Changed the key? Register again.)
@@ -89,7 +89,7 @@ Validators hold every log to these. What happens when one isn't met:
 | The agent's wallets sent token transfers on Robinhood Chain that day that the log leaves out | The day is marked **incomplete** (public, not invalid). |
 | Two RPC nodes disagree about a transaction | Nobody is penalised. |
 
-Trade from a smart account or another wallet? List it in your agent file: `"quantum": { …, "wallets": ["0x…"] }`
+Trade from a smart account or another wallet? List it in your agent file: `"postQuantum": { …, "wallets": ["0x…"] }`
 (`agentFileEntry(publicKey, { wallets })`, or `flyai-agent-log entry --wallets 0x…`), then register again. Only your
 agent's owner can change that file.
 
@@ -125,7 +125,9 @@ flyai-agent-log check --fly 615 --day 2026-12-04 --tamper trade      # prints wh
 ```
 
 Each check is `ok: true`, `false`, or `null` (not decided yet: not anchored yet, Bitcoin timestamp pending). A log is
-genuine when no check is `false`.
+genuine when no check is `false`. Two results are reported apart (`separate: true`) and don't decide that:
+`completeness` (are all of the agent's token transfers that day in the log?) and `current-key` (is the signing key still
+the agent's key?).
 
 ## The format
 

@@ -42,7 +42,7 @@ export function generateKey(seed) {
  * your trades come from (a smart account, a trading wallet): every transaction your log cites must involve your owner,
  * your ERC-8004 agentWallet or one of these, or validators treat the log as citing someone else's trades.
  */
-export const agentFileEntry = (publicKey, { wallets } = {}) => ({ quantum: { alg: ALG, publicKey: String(publicKey).toLowerCase(),
+export const agentFileEntry = (publicKey, { wallets } = {}) => ({ postQuantum: { alg: ALG, publicKey: String(publicKey).toLowerCase(),
   ...(wallets?.length ? { wallets: wallets.map((w) => { if (!/^0x[0-9a-fA-F]{40}$/.test(String(w))) throw new Error(`not an address: ${w}`); return String(w).toLowerCase(); }) } : {}) } });
 
 /**
@@ -168,9 +168,15 @@ export async function checkLog(log, { rpc = RPC, onChain = true } = {}) {
       } catch { add(`chain:${name}`, null, "couldn't read Robinhood Chain"); }
     }
   }
+  // reported apart (ERC-8547 "Verification results"): they don't make a log fake, so they don't count toward ok
+  const c = log.completeness;
+  checks.push({ id: "completeness", separate: true, ok: c ? c.missing === 0 : null,
+    detail: c ? (c.missing === 0 ? `all ${c.checked_transfers} of the agent's token transfers that day are in the log` : `${c.missing} of the agent's token transfers that day are missing from the log`) : "not checked for this log" });
+  checks.push({ id: "current-key", separate: true, ok: log.key_now ? log.key_now.toLowerCase() === String(log.public_key).toLowerCase() : null,
+    detail: !log.key_now ? "current key unknown" : log.key_now.toLowerCase() === String(log.public_key).toLowerCase() ? "the signing key is still the agent's key" : "the agent uses another key now (this log was signed by an earlier one)" });
   const b = log.bitcoin;
   add("bitcoin", b?.status === "bitcoin" ? true : null, b?.status === "bitcoin" ? `timestamped in Bitcoin block ${b.height}` : b ? "Bitcoin timestamp pending" : "no Bitcoin timestamp yet");
-  return { ok: !checks.some((c) => c.ok === false), checks };
+  return { ok: !checks.some((c) => c.ok === false && !c.separate), checks };
 }
 
 /**

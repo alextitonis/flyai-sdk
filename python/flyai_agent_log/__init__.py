@@ -27,7 +27,7 @@ __all__ = [
     "day_message", "sign_day", "verify_day", "root_from_proof", "Client", "ApiError",
     "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper",
 ]
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 ALG = "ML-DSA-65"
 SERVER = "https://flyai-mine.fly.dev"
@@ -75,7 +75,7 @@ def agent_file_entry(public_key: str, wallets: list[str] | None = None) -> dict:
             if not re.fullmatch(r"0x[0-9a-fA-F]{40}", str(w)):
                 raise ValueError(f"not an address: {w}")
         q["wallets"] = [str(w).lower() for w in wallets]
-    return {"quantum": q}
+    return {"postQuantum": q}
 
 
 def _field(v) -> str:
@@ -252,10 +252,20 @@ def check_log(log: dict, rpc: str = RPC, on_chain: bool = True) -> dict:
                     else f"{label} on Robinhood Chain holds this day root" if r == day_root else f"the chain holds another root ({r})")
             except Exception:
                 add(f"chain:{name}", None, "couldn't read Robinhood Chain")
+    # reported apart (ERC-8547 "Verification results"): they don't make a log fake, so they don't count toward ok
+    c = log.get("completeness")
+    checks.append({"id": "completeness", "separate": True, "ok": (c["missing"] == 0) if c else None,
+                   "detail": (f"all {c['checked_transfers']} of the agent's token transfers that day are in the log" if c["missing"] == 0
+                              else f"{c['missing']} of the agent's token transfers that day are missing from the log") if c else "not checked for this log"})
+    kn = log.get("key_now")
+    same = bool(kn) and kn.lower() == str(log["public_key"]).lower()
+    checks.append({"id": "current-key", "separate": True, "ok": same if kn else None,
+                   "detail": "current key unknown" if not kn else "the signing key is still the agent's key" if same
+                   else "the agent uses another key now (this log was signed by an earlier one)"})
     b = log.get("bitcoin")
     add("bitcoin", True if b and b.get("status") == "bitcoin" else None,
         f"timestamped in Bitcoin block {b['height']}" if b and b.get("status") == "bitcoin" else "Bitcoin timestamp pending" if b else "no Bitcoin timestamp yet")
-    return {"ok": not any(c["ok"] is False for c in checks), "checks": checks}
+    return {"ok": not any(c["ok"] is False and not c.get("separate") for c in checks), "checks": checks}
 
 
 def tamper(log: dict, how: str = "trade") -> dict:

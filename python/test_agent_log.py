@@ -31,7 +31,7 @@ def test_sign_and_tamper():
     assert verify_day(s, 7, k["publicKey"])
     assert not verify_day(s, 8, k["publicKey"])
     assert not verify_day(dict(s, trades=[lines[0].replace("|NVDA|", "|TSLA|")]), 7, k["publicKey"])
-    assert agent_file_entry(k["publicKey"])["quantum"]["alg"] == "ML-DSA-65"
+    assert agent_file_entry(k["publicKey"])["postQuantum"]["alg"] == "ML-DSA-65"
     # times written as JavaScript writes them: Unix ms and naive datetimes as UTC
     from datetime import datetime
     assert trade_line(1764720000123, "X", "buy").split("|")[0] == "2025-12-03T00:00:00.123Z"

@@ -9,7 +9,7 @@ const v = JSON.parse(readFileSync(new URL("./vectors.json", import.meta.url), "u
 const k = generateKey(v.seed);
 check("the same seed gives the vector's public key", k.publicKey === v.public_key);
 check("generateKey() without a seed makes a fresh 32-byte seed", /^0x[0-9a-f]{64}$/.test(generateKey().seed));
-check("agent file entry", agentFileEntry(k.publicKey).quantum.alg === "ML-DSA-65");
+check("agent file entry", agentFileEntry(k.publicKey).postQuantum.alg === "ML-DSA-65");
 const lines = v.trades.map(tradeLine);
 check("trade lines match the vector", JSON.stringify(lines) === JSON.stringify(v.lines), JSON.stringify(lines));
 check("root matches the vector", merkleRoot(lines) === v.root);

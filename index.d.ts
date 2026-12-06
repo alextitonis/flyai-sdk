@@ -9,7 +9,7 @@ export interface SignedDay { day: string; trades: string[]; root: string; messag
 export interface ProofStep { hash: string; left: boolean }
 
 export declare function generateKey(seed?: string): Key;
-export declare function agentFileEntry(publicKey: string, opts?: { wallets?: string[] }): { quantum: { alg: "ML-DSA-65"; publicKey: string; wallets?: string[] } };
+export declare function agentFileEntry(publicKey: string, opts?: { wallets?: string[] }): { postQuantum: { alg: "ML-DSA-65"; publicKey: string; wallets?: string[] } };
 export declare function tradeLine(t: Trade): string;
 export declare function merkleRoot(lines: string[]): string;
 export declare function dayMessage(agentId: number, day: string, trades: number, root: string): string;
@@ -21,8 +21,9 @@ export declare const ANCHORS: { flies: string; validated: string };
 export declare const RPC: string;
 export interface PublishedLog extends SignedDay { fly?: number; agent?: number; public_key: string; leaf: string; wallets?: string[];
   validation: { status: string; reason: string | null; verdicts: number; said_valid: number; incomplete: unknown };
-  day_root: string | null; proof: ProofStep[] | null; in_day: boolean; bitcoin: { status: string; height: number | null; ots: string; file: string } | null; anchor: unknown }
-export interface Check { id: string; ok: boolean | null; detail: string }
+  day_root: string | null; proof: ProofStep[] | null; in_day: boolean; key_now?: string | null;
+  completeness?: { missing: number; examples: string[]; checked_transfers: number } | null; bitcoin: { status: string; height: number | null; ots: string; file: string } | null; anchor: unknown }
+export interface Check { id: string; ok: boolean | null; detail: string; separate?: boolean }
 export declare function flyMessage(fly: number, day: string, trades: number, root: string): string;
 export declare function fetchLog(q: { fly?: number; agent?: number; day: string | Date; server?: string }): Promise<PublishedLog>;
 export declare function checkLog(log: PublishedLog, opts?: { rpc?: string; onChain?: boolean }): Promise<{ ok: boolean; checks: Check[] }>;
