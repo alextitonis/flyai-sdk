@@ -62,6 +62,10 @@ def test_check_log():
     with_v = {**fx, "validated": {"leaf_format": "pq-leaf-v2", "leaf": leaf, "root": root_from_proof(leaf, proof), "proof": proof, "in_day": True}}
     assert next(c for c in check_log(with_v, on_chain=False)["checks"] if c["id"] == "proof:validated")["ok"] is True
     assert fails(tamper(with_v, "signature")) == "signature,proof:validated"
+    # 0.4.0: a line with chain also names the token (10 fields, lowercase); without chain it stays 8
+    ten = trade_line(0, "NVDA", "buy", tx="0x" + "1" * 64, chain="eip155:4663", token="0xABC0000000000000000000000000000000000001").split("|")
+    assert len(ten) == 10 and ten[8] == "eip155:4663" and ten[9] == "0xabc0000000000000000000000000000000000001"
+    assert len(trade_line(0, "NVDA", "buy").split("|")) == 8
 
 
 if __name__ == "__main__":

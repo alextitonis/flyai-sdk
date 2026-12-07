@@ -49,9 +49,15 @@ export const agentFileEntry = (publicKey, { wallets } = {}) => ({ postQuantum: {
  * One trade as a line: time | symbol | side | qty | usd | price | tx | tag. `tx` is the transaction hash (0x + 64 hex,
  * checked on chain by validators) or any venue id. No field may contain | or a line break.
  */
-export function tradeLine({ time, symbol, side, qty = "", usd = "", price = "", tx = "", tag = "" }) {
+/**
+ * One trade as a line: time | symbol | side | qty | usd | price | tx | tag, and with `chain` (CAIP-2, e.g. "eip155:4663")
+ * also | chain | token (0.4.0, ERC-8547): naming the token contract the trade moved lets validators require that token's
+ * own Transfer, so a contract emitting fake events naming your wallet can't pass for your trade.
+ */
+export function tradeLine({ time, symbol, side, qty = "", usd = "", price = "", tx = "", tag = "", chain, token }) {
   const t = time instanceof Date ? time.toISOString() : typeof time === "number" ? new Date(time).toISOString() : String(time);
-  const fields = [t, symbol, side, qty, usd, price, tx, tag].map((f) => (f === null || f === undefined ? "" : String(f)));
+  const tok = chain && /^0x[0-9a-fA-F]{40}$/.test(String(token ?? "")) ? String(token).toLowerCase() : token;
+  const fields = [t, symbol, side, qty, usd, price, tx, tag, ...(chain ? [chain, tok] : [])].map((f) => (f === null || f === undefined ? "" : String(f)));
   for (const f of fields) if (/[|\r\n]/.test(f)) throw new Error(`a field can't contain | or a line break: ${JSON.stringify(f)}`);
   return fields.join("|");
 }

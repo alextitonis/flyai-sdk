@@ -26,7 +26,7 @@ __all__ = [
     "ALG", "SERVER", "CHAIN_ID", "IDENTITY_REGISTRY", "generate_key", "agent_file_entry", "trade_line", "merkle_root",
     "day_message", "sign_day", "verify_day", "root_from_proof", "Client", "ApiError",
     "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper", "attestation_leaf", "leaf_of"]
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 ALG = "ML-DSA-65"
 SERVER = "https://flyai-mine.fly.dev"
@@ -104,11 +104,17 @@ def _time_text(time) -> str:
     return str(time)
 
 
-def trade_line(time, symbol: str, side: str, qty="", usd="", price="", tx: str = "", tag: str = "") -> str:
+def trade_line(time, symbol: str, side: str, qty="", usd="", price="", tx: str = "", tag: str = "",
+               chain: str | None = None, token: str | None = None) -> str:
     """One trade as a line: time | symbol | side | qty | usd | price | tx | tag. `tx` is the transaction hash
-    (0x + 64 hex, checked on chain by validators) or any venue id. No field may contain | or a line break."""
+    (0x + 64 hex, checked on chain by validators) or any venue id. With `chain` (CAIP-2, e.g. "eip155:4663") the line
+    also ends in | chain | token (0.4.0, ERC-8547): naming the token contract lets validators require that token's own
+    Transfer, so fake events naming your wallet can't pass for your trade. No field may contain | or a line break."""
     t = _time_text(time)
     fields = [t, symbol, side, _field(qty), _field(usd), _field(price), _field(tx), _field(tag)]
+    if chain:
+        tok = token.lower() if token and re.fullmatch(r"0x[0-9a-fA-F]{40}", token) else _field(token)
+        fields += [chain, tok]
     for f in fields:
         if re.search(r"[|\r\n]", str(f)):
             raise ValueError(f"a field can't contain | or a line break: {f!r}")

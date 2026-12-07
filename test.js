@@ -42,5 +42,10 @@ check("pq-leaf-v2 leaf matches the vector", attestationLeaf(v.message, v.signatu
   check("a validated pq-leaf-v2 day checks out", (await checkLog(withV, { onChain: false })).checks.find((c) => c.id === "proof:validated")?.ok === true);
   check("a changed signature fails the v2 proof too", (await fails(tamper(withV, "signature"))) === "signature,proof:validated");
 }
+{
+  const l = tradeLine({ time: 0, symbol: "NVDA", side: "buy", tx: "0x" + "1".repeat(64), chain: "eip155:4663", token: "0xABC0000000000000000000000000000000000001" }).split("|");
+  check("0.4.0: a line with chain also names the token (10 fields, lowercase)", l.length === 10 && l[8] === "eip155:4663" && l[9] === "0xabc0000000000000000000000000000000000001");
+  check("without chain it stays 8 fields", tradeLine({ time: 0, symbol: "NVDA", side: "buy" }).split("|").length === 8);
+}
 console.log(failed ? `${failed} FAILED` : "all ok");
 process.exit(failed ? 1 : 0);

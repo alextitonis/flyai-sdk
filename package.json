@@ -1,6 +1,6 @@
 {
   "name": "flyai-agent-log",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Post-quantum tools for Robinhood Chain: ML-DSA-65 signed trade logs for ERC-8004 agents (fly.ai validators) and fly.ai's Quantum Vault (WOTS+ one-time keys)",
   "type": "module",
   "main": "index.js",
