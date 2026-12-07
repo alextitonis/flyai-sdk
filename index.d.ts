@@ -16,12 +16,17 @@ export declare function dayMessage(agentId: number, day: string, trades: number,
 export declare function signDay(a: { agentId: number; day: string | Date; lines: string[]; secretKey: string }): SignedDay;
 export declare function verifyDay(signed: SignedDay, agentId: number, publicKey: string): boolean;
 export declare function rootFromProof(leaf: string, proof: ProofStep[]): string;
+/** ERC-8547 leaf formats: "pq-leaf-v1" = leaf(utf8(message)); "pq-leaf-v2" = keccak256(0x03 || keccak256(message) || keccak256(signature)). */
+export type LeafFormat = "pq-leaf-v1" | "pq-leaf-v2";
+export declare function attestationLeaf(message: string, signature: string): string;
+export declare function leafOf(format: LeafFormat | undefined, message: string, signature: string): string;
 
 export declare const ANCHORS: { flies: string; validated: string };
 export declare const RPC: string;
 export interface PublishedLog extends SignedDay { fly?: number; agent?: number; public_key: string; leaf: string; wallets?: string[];
   validation: { status: string; reason: string | null; verdicts: number; said_valid: number; incomplete: unknown };
-  day_root: string | null; proof: ProofStep[] | null; in_day: boolean; key_now?: string | null;
+  leaf_format?: LeafFormat; day_root: string | null; proof: ProofStep[] | null; in_day: boolean; key_now?: string | null;
+  validated?: { leaf_format: LeafFormat; leaf: string; root: string | null; proof: ProofStep[] | null; in_day: boolean; bitcoin: unknown; anchor: unknown };
   completeness?: { missing: number; examples: string[]; checked_transfers: number } | null; bitcoin: { status: string; height: number | null; ots: string; file: string } | null; anchor: unknown }
 export interface Check { id: string; ok: boolean | null; detail: string; separate?: boolean }
 export declare function flyMessage(fly: number, day: string, trades: number, root: string): string;

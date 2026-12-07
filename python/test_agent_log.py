@@ -4,7 +4,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from flyai_agent_log import (agent_file_entry, check_log, tamper, day_message, generate_key, merkle_root, root_from_proof, sign_day,  # noqa: E402
+from flyai_agent_log import (agent_file_entry, attestation_leaf, leaf_of, check_log, tamper, day_message, generate_key, merkle_root, root_from_proof, sign_day,  # noqa: E402
                              trade_line, verify_day)
 
 V = json.loads((pathlib.Path(__file__).parent.parent / "vectors.json").read_text())
@@ -54,6 +54,14 @@ def test_check_log():
     assert fails(tamper(fx, "trade")) == "lines"
     assert fails(tamper(fx, "signature")) == "signature"
     assert fails(tamper(fx, "root")) == "signature,lines,proof"
+
+    # ERC-8547 pq-leaf-v2: the leaf commits to the signature, so a validated day's proof fails for a changed signature
+    assert attestation_leaf(V["message"], V["signature"]) == V["attestation_leaf_v2"] == leaf_of("pq-leaf-v2", V["message"], V["signature"])
+    proof = [{"hash": "0x" + "ab" * 32, "left": False}]
+    leaf = attestation_leaf(fx["message"], fx["signature"])
+    with_v = {**fx, "validated": {"leaf_format": "pq-leaf-v2", "leaf": leaf, "root": root_from_proof(leaf, proof), "proof": proof, "in_day": True}}
+    assert next(c for c in check_log(with_v, on_chain=False)["checks"] if c["id"] == "proof:validated")["ok"] is True
+    assert fails(tamper(with_v, "signature")) == "signature,proof:validated"
 
 
 if __name__ == "__main__":

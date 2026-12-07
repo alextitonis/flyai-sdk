@@ -53,5 +53,6 @@
         "left": true
       }
     ]
-  }
+  },
+  "attestation_leaf_v2": "0x5631a72f5314ea08b7596ee9f0a34888bc8fc6dc47fa68a8cdb909b262e4da14"
 }

@@ -100,6 +100,18 @@ export function rootFromProof(leafHex, proof) {
 }
 
 const leaf_ = leaf;
+
+/**
+ * ERC-8547 leaf formats. "pq-leaf-v1": leaf(utf8(message)). "pq-leaf-v2": keccak256(0x03 || keccak256(utf8(message))
+ * || keccak256(signature)), so the anchored root commits to the signature too. fly.ai's validated days (FlyLogRootsV2)
+ * use v2 from 2026-12-06; FlyLogRoots (the flies' own tree) stays v1.
+ */
+export function attestationLeaf(message, signature) {
+  const b = new Uint8Array(65);
+  b[0] = 3; b.set(keccak_256(utf8(message)), 1); b.set(keccak_256(unhex(signature)), 33);
+  return hex(keccak_256(b));
+}
+export const leafOf = (format, message, signature) => (format === "pq-leaf-v2" ? attestationLeaf(message, signature) : hex(leaf_(utf8(message))));
 // ---- checking any log yourself (2026-12-06): pull a signed day from fly.ai and verify every step locally ----
 
 /** Where each kind of day root is anchored on Robinhood Chain (rootOf(unix day)). */
@@ -150,21 +162,30 @@ export async function checkLog(log, { rpc = RPC, onChain = true } = {}) {
     : "the signed text doesn't match this log's id, day, count or root");
   const computed = merkleRoot(log.trades);
   add("lines", computed === log.root, computed === log.root ? "the trade lines hash to the signed root" : `the trade lines hash to ${computed}, not the signed root`);
-  const leaf = hex(leaf_(utf8(log.message)));
+  const leaf = leafOf(log.leaf_format, log.message, log.signature);
   const proofRoot = log.day_root && Array.isArray(log.proof) ? rootFromProof(leaf, log.proof) : null;
   add("proof", log.day_root ? proofRoot === log.day_root : null,
     !log.day_root ? "the day's root isn't made yet" : proofRoot === log.day_root ? "the Merkle proof leads from this log to the day's root" : "the proof doesn't lead to the day's root");
   const v = log.validation ?? {};
   add("validators", v.status === "valid" ? true : v.status === "invalid" ? false : null,
     v.status === "valid" ? `${v.said_valid ?? 0} of ${v.verdicts ?? 0} validators and the server found it valid` : v.status === "invalid" ? `invalid: ${v.reason}` : "still being checked");
-  if (onChain && log.day_root) {
+  // the validated tree (FlyLogRootsV2) has its own leaf format, root and proof; a fly's top-level ones are FlyLogRoots'
+  const vd = log.validated;
+  const vRoot = vd ? vd.root : log.day_root;
+  const vProof = vd ? (vd.root && Array.isArray(vd.proof) ? rootFromProof(leafOf(vd.leaf_format, log.message, log.signature), vd.proof) === vd.root : null)
+    : proofRoot === log.day_root;
+  if (vd && isFly) add("proof:validated", vd.root ? vProof : null,
+    !vd.root ? "the validated day's root isn't made yet" : vProof ? `the ${vd.leaf_format} proof leads from this log to the validated day's root` : "the proof doesn't lead to the validated day's root");
+  if (onChain && (log.day_root || vRoot)) {
     for (const [name, contract] of isFly ? [["flies", ANCHORS.flies], ["validated", ANCHORS.validated]] : [["validated", ANCHORS.validated]]) {
+      const want = name === "flies" ? log.day_root : vRoot;
+      const label = name === "flies" ? "FlyLogRoots" : "FlyLogRootsV2";
+      if (!want) { add(`chain:${name}`, null, `${label}: this day's root isn't made yet`); continue; }
       try {
         const r = await rootOnChain(contract, log.day, rpc);
         const zero = /^0x0+$/.test(r);
-        add(`chain:${name}`, zero ? null : r === log.day_root,
-          zero ? `${name === "flies" ? "FlyLogRoots" : "FlyLogRootsV2"} has no root for ${log.day} yet` : r === log.day_root
-            ? `${name === "flies" ? "FlyLogRoots" : "FlyLogRootsV2"} on Robinhood Chain holds this day root` : `the chain holds another root (${r})`);
+        add(`chain:${name}`, zero ? null : r === want,
+          zero ? `${label} has no root for ${log.day} yet` : r === want ? `${label} on Robinhood Chain holds this day root` : `the chain holds another root (${r})`);
       } catch { add(`chain:${name}`, null, "couldn't read Robinhood Chain"); }
     }
   }

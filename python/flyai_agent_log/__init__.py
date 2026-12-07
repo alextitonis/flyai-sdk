@@ -25,9 +25,8 @@ from dilithium_py.ml_dsa import ML_DSA_65
 __all__ = [
     "ALG", "SERVER", "CHAIN_ID", "IDENTITY_REGISTRY", "generate_key", "agent_file_entry", "trade_line", "merkle_root",
     "day_message", "sign_day", "verify_day", "root_from_proof", "Client", "ApiError",
-    "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper",
-]
-__version__ = "0.2.1"
+    "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper", "attestation_leaf", "leaf_of"]
+__version__ = "0.3.0"
 
 ALG = "ML-DSA-65"
 SERVER = "https://flyai-mine.fly.dev"
@@ -160,6 +159,17 @@ def verify_day(signed: dict, agent_id: int, public_key: str) -> bool:
         return False
 
 
+def attestation_leaf(message: str, signature: str) -> str:
+    """ERC-8547 pq-leaf-v2: keccak256(0x03 || keccak256(utf8(message)) || keccak256(signature)). fly.ai's validated days
+    (FlyLogRootsV2) use it from 2026-12-06, so the anchored root commits to the signature too."""
+    return _hex(_k(b"" + _k(message.encode()) + _k(_unhex(signature))))
+
+
+def leaf_of(fmt: str | None, message: str, signature: str) -> str:
+    """The leaf in an ERC-8547 leaf format: "pq-leaf-v2" (message + signature), else "pq-leaf-v1" (the message)."""
+    return attestation_leaf(message, signature) if fmt == "pq-leaf-v2" else _hex(_leaf(message.encode()))
+
+
 def root_from_proof(leaf: str, proof: list[dict]) -> str:
     """Walks a proof from the day endpoint up to the anchored root."""
     h = _unhex(leaf)
@@ -234,7 +244,7 @@ def check_log(log: dict, rpc: str = RPC, on_chain: bool = True) -> dict:
     computed = merkle_root(log["trades"])
     add("lines", computed == log["root"], "the trade lines hash to the signed root" if computed == log["root"] else f"the trade lines hash to {computed}, not the signed root")
     day_root = log.get("day_root")
-    proof_root = root_from_proof(_hex(_leaf(log["message"].encode())), log["proof"]) if day_root and isinstance(log.get("proof"), list) else None
+    proof_root = root_from_proof(leaf_of(log.get("leaf_format"), log["message"], log["signature"]), log["proof"]) if day_root and isinstance(log.get("proof"), list) else None
     add("proof", (proof_root == day_root) if day_root else None, "the day's root isn't made yet" if not day_root else
         "the Merkle proof leads from this log to the day's root" if proof_root == day_root else "the proof doesn't lead to the day's root")
     v = log.get("validation") or {}
@@ -242,14 +252,29 @@ def check_log(log: dict, rpc: str = RPC, on_chain: bool = True) -> dict:
     add("validators", True if st == "valid" else False if st == "invalid" else None,
         f"{v.get('said_valid', 0)} of {v.get('verdicts', 0)} validators and the server found it valid" if st == "valid"
         else f"invalid: {v.get('reason')}" if st == "invalid" else "still being checked")
-    if on_chain and day_root:
+    # the validated tree (FlyLogRootsV2) has its own leaf format, root and proof; a fly's top-level ones are FlyLogRoots'
+    vd = log.get("validated")
+    v_root = vd.get("root") if vd else day_root
+    if vd:
+        v_proof = (root_from_proof(leaf_of(vd.get("leaf_format"), log["message"], log["signature"]), vd["proof"]) == vd["root"]
+                   if vd.get("root") and isinstance(vd.get("proof"), list) else None)
+    else:
+        v_proof = proof_root == day_root
+    if vd and is_fly:
+        add("proof:validated", v_proof if vd.get("root") else None, "the validated day's root isn't made yet" if not vd.get("root")
+            else f"the {vd.get('leaf_format')} proof leads from this log to the validated day's root" if v_proof else "the proof doesn't lead to the validated day's root")
+    if on_chain and (day_root or v_root):
         for name, contract in ([("flies", ANCHORS["flies"]), ("validated", ANCHORS["validated"])] if is_fly else [("validated", ANCHORS["validated"])]):
             label = "FlyLogRoots" if name == "flies" else "FlyLogRootsV2"
+            want = day_root if name == "flies" else v_root
+            if not want:
+                add(f"chain:{name}", None, f"{label}: this day's root isn't made yet")
+                continue
             try:
                 r = _root_on_chain(contract, log["day"], rpc)
                 zero = int(r, 16) == 0
-                add(f"chain:{name}", None if zero else r == day_root, f"{label} has no root for {log['day']} yet" if zero
-                    else f"{label} on Robinhood Chain holds this day root" if r == day_root else f"the chain holds another root ({r})")
+                add(f"chain:{name}", None if zero else r == want, f"{label} has no root for {log['day']} yet" if zero
+                    else f"{label} on Robinhood Chain holds this day root" if r == want else f"the chain holds another root ({r})")
             except Exception:
                 add(f"chain:{name}", None, "couldn't read Robinhood Chain")
     # reported apart (ERC-8547 "Verification results"): they don't make a log fake, so they don't count toward ok
