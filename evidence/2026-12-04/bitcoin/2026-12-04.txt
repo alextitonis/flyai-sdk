@@ -1,0 +1,5 @@
+fly.ai Trader Fly signed trade logs (ML-DSA-65), FlyLogRoots
+day 2026-12-04 (unix day 20791)
+root 0xecf21339c70a6513982909fd1ee46343866fe1e2647c062ffdcf02cf5f6b6214
+leaves 24
+anchor chain 4663 contract 0xd73082220034a009f51408d902bb0de7416644e1 rootOf(20791)

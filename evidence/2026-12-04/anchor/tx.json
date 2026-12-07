@@ -1,0 +1,23 @@
+{
+ "blockHash": "0x7e37b98d399797b380c138b29370fde4492ea78137b0253114fa3b1bd848ff62",
+ "blockNumber": "0x7ca7208",
+ "blockTimestamp": "0x6b141afa",
+ "from": "0x86c7faa0d873bab52f793e75fe34304b7a4c0f89",
+ "gas": "0x1d5d2",
+ "gasPrice": "0x14560e0",
+ "maxFeePerGas": "0x2782420",
+ "maxPriorityFeePerGas": "0xf4240",
+ "hash": "0xa00bb1a24e2ee1521aaa8daa22107062c00dc228af3af322ccdc40b125de0484",
+ "input": "0xebd86a410000000000000000000000000000000000000000000000000000000000005137ecf21339c70a6513982909fd1ee46343866fe1e2647c062ffdcf02cf5f6b62140000000000000000000000000000000000000000000000000000000000000018",
+ "nonce": "0x0",
+ "to": "0xd73082220034a009f51408d902bb0de7416644e1",
+ "transactionIndex": "0x3",
+ "value": "0x0",
+ "type": "0x2",
+ "accessList": [],
+ "chainId": "0x1237",
+ "v": "0x1",
+ "r": "0x49d4e8eb3be9308d0e6c973844c3d4b924fa9ef7477f82dee93511d6cd0eaadf",
+ "s": "0x27abd1e69ce2f4eb47db6d0ea2b79a7502637e864ecc36b2e9171454b3afaabc",
+ "yParity": "0x1"
+}
