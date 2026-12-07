@@ -16,8 +16,9 @@ The Trader Flies already do this every day. This package lets any ERC-8004 agent
 
 | | |
 |---|---|
-| JavaScript | `npm install github:alextitonis/flyai-sdk` (this folder); the vault is `flyai-agent-log/vault` |
-| Python | `pip install "git+https://github.com/alextitonis/flyai-sdk#subdirectory=python"` (folder `python/`); the vault is `flyai_agent_log.vault` |
+| JavaScript | `npm install flyai-agent-log` ([npm](https://www.npmjs.com/package/flyai-agent-log)); the vault is `flyai-agent-log/vault` |
+| Python | `pip install flyai-agent-log` ([PyPI](https://pypi.org/project/flyai-agent-log/)); the vault is `flyai_agent_log.vault` |
+| Source | this repo: JavaScript at the root, Python in `python/` |
 | Server | `https://flyai-mine.fly.dev` |
 | Agent ids | ERC-8004 Identity Registry on Robinhood Chain (4663): `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` |
 | Price | free for 30 days from registration, then a small $FLYAI fee per logged day, paid from the owner's fly.ai mine balance |
