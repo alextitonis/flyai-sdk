@@ -1,0 +1,17 @@
+{
+  "name": "flyai-wallet-example",
+  "private": true,
+  "version": "0.1.0",
+  "description": "A test wallet for Robinhood Chain on flyai-agent-log: holdings, NFTs, send, swap and the Quantum Vault, all in the browser",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "npx serve out"
+  },
+  "dependencies": {
+    "flyai-agent-log": "file:../..",
+    "next": "16.5.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

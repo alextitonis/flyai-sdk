@@ -10,6 +10,10 @@
 //   deposit  --token FLYAI --amount 250000         approve if needed, then deposit (ETH, USDG, NVDA need 200k FLYAI in first)
 //   withdraw --token ETH --amount 0.01 [--to 0x…]  take out with the next one-time key (default: to the agent's wallet)
 //   pay      --token USDG --amount 5 --to 0x…      pay someone straight from the vault
+//   send     --token ETH --amount 0.01 --to 0x…    send from the wallet itself (not the vault)
+//   send-nft --collection 0x… --id 7 --to 0x… [--amount 1]   send an NFT (ERC-721, or ERC-1155 with --amount)
+//   swap     --from ETH --to USDG --amount 0.01    swap in the wallet through Relay (quote: add --quote-only)
+//   token    --address 0x…                         name, symbol and decimals of a token
 //   resend                                         send again a signed call that wasn't mined
 //   recover | cancel-recovery                      lost phrase (30-day takeover) | stop one with the current phrase
 //   log      --symbol FLYAI --side buy [--qty --usd --price --tx --tag]   add a line to today's log
@@ -39,6 +43,11 @@ export async function runAgent(argv) {
     deposit: (a) => a.deposit(need("token"), String(need("amount"))),
     withdraw: (a) => a.withdraw(need("token"), String(need("amount")), opt.to ?? a.address),
     pay: (a) => a.pay(need("token"), String(need("amount")), need("to")),
+    send: (a) => a.transfer(need("token"), String(need("amount")), need("to")),
+    "send-nft": (a) => a.sendNft(need("collection"), need("id"), need("to"), BigInt(opt.amount ?? 1)),
+    swap: async (a) => { if (opt["quote-only"]) { const { quote, ...q } = await a.quoteSwap(need("from"), need("to"), String(need("amount"))); return q; }
+      return a.swap(need("from"), need("to"), String(need("amount"))); },
+    token: (a) => a.tokenInfo(need("address")),
     resend: (a) => a.resendPending(),
     recover: (a) => a.startRecovery(),
     "cancel-recovery": (a) => a.cancelRecovery(),

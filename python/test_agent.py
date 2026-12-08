@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as d:
     check("too many decimals is refused", raises(lambda: a.units(a.token("USDG"), "1.0000001")))
     check("format", a.format(a.token("USDG"), 1_500_000) == "1.5")
     tools = agent_tools(a)
-    check("tools", [t["name"] for t in tools] == ["vault_status", "vault_setup", "vault_deposit", "vault_withdraw", "vault_resend_pending", "log_trade"]
+    check("tools", [t["name"] for t in tools] == ["vault_status", "vault_setup", "vault_deposit", "vault_withdraw", "wallet_send", "swap", "vault_resend_pending", "log_trade"]
           and all(t["input_schema"]["type"] == "object" for t in tools))
     r = a.record_trade("FLYAI", "buy", qty="1", time="2026-12-08T10:00:00Z")
     check("record_trade", r["day"] == "2026-12-08" and r["count"] == 1 and len(r["line"].split("|")) == 8)

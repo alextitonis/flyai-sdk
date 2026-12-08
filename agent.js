@@ -1,395 +1,47 @@
 /**
- * flyai-agent-log/agent: one object for an AI agent on Robinhood Chain. Its wallet sends its own transactions, its
- * tokens sit in fly.ai's Quantum Vault (wallet AND post-quantum one-time key to take anything out), and its trades go
- * into a post-quantum signed daily log (ERC-8547) checked by fly.ai's validators.
+ * flyai-agent-log/agent: the Agent for Node. State lives in files under `stateDir` (default ".flyai-agent"), and
+ * Agent.fromEnv() reads the keys from the environment. The Agent itself is in agent-core.js (browsers: import
+ * "flyai-agent-log/agent-core" and give it localStorageStore()).
  *
  *   const agent = Agent.fromEnv();                 // FLYAI_AGENT_KEY (+ FLYAI_VAULT_PHRASE, FLYAI_LOG_SEED, FLYAI_AGENT_ID)
  *   await agent.setupVault();                      // once: makes a 24-word phrase if there is none, registers key #0
  *   await agent.deposit("FLYAI", "250000");        // approves if needed, then deposits
  *   await agent.withdraw("FLYAI", "1000");         // back to the agent's wallet: signs with the next one-time key
  *   await agent.pay("USDG", "5", "0xRecipient");   // straight from the vault to someone else
+ *   await agent.transfer("ETH", "0.01", "0x…");    // from the wallet itself
+ *   await agent.swap("ETH", "USDG", "0.01");       // through Relay
  *   await agent.status();
  *
- * ONE KEY SIGNS ONE MESSAGE. Every signed call is written to the journal (state dir, pending.json) BEFORE any node
+ * ONE KEY SIGNS ONE MESSAGE. Every signed vault call is written to the journal (stateDir/pending.json) BEFORE any node
  * sees it. If it doesn't get mined, the same call is sent again; a different one is never signed with that key.
- *
- * Amounts are decimal strings in token units ("1.5") or bigints in base units (1500000000000000000n).
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { secp256k1 } from "@noble/curves/secp256k1.js";
-import { keccak_256 } from "@noble/hashes/sha3.js";
-import { CHAIN_ID, RPC, TOKENS, VAULT, Vault, approveTx, depositEthTx, depositTx, newPhrase, phraseValid, setupTx } from "./vault.js";
-import { Client, SERVER, generateKey, signDay, tradeLine } from "./index.js";
+import { Agent as CoreAgent } from "./agent-core.js";
+import { RPC } from "./vault.js";
 
-const ZERO_KEY = /^0x0{64}$/;
-const hex = (b) => "0x" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-const unhex = (h) => {
-  const s = String(h).replace(/^0x/, "");
-  if (!/^([0-9a-fA-F]{2})*$/.test(s)) throw new Error(`not hex: ${h}`);
-  return Uint8Array.from(s.match(/../g) ?? [], (x) => parseInt(x, 16));
-};
-const cat = (...p) => { const o = new Uint8Array(p.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of p) { o.set(x, i); i += x.length; } return o; };
-const json = (v) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x), 2);
-const plain = (v) => JSON.parse(json(v));
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const isAddr = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a));
+export * from "./agent-core.js";
 
-// ---- RLP and EIP-1559 transactions (all a wallet needs) ----
-
-function bytesOfInt(n) {
-  n = BigInt(n);
-  if (n < 0n) throw new Error("negative");
-  if (n === 0n) return new Uint8Array();
-  let h = n.toString(16); if (h.length % 2) h = "0" + h;
-  return unhex(h);
-}
-function rlpLen(len, offset) {
-  if (len < 56) return Uint8Array.of(offset + len);
-  const l = bytesOfInt(len);
-  return cat(Uint8Array.of(offset + 55 + l.length), l);
-}
-export function rlp(x) {
-  if (Array.isArray(x)) { const body = cat(...x.map(rlp)); return cat(rlpLen(body.length, 0xc0), body); }
-  const b = x instanceof Uint8Array ? x : typeof x === "bigint" || typeof x === "number" ? bytesOfInt(x) : unhex(x);
-  if (b.length === 1 && b[0] < 0x80) return b;
-  return cat(rlpLen(b.length, 0x80), b);
-}
-/** The address of a secp256k1 private key. */
-export function addressOf(privateKey) {
-  const pub = secp256k1.getPublicKey(unhex(privateKey), false);
-  return checksum(hex(keccak_256(pub.slice(1)).slice(12)));
-}
-export function checksum(a) {
-  const s = String(a).toLowerCase().replace(/^0x/, "");
-  const h = hex(keccak_256(new TextEncoder().encode(s))).slice(2);
-  return "0x" + [...s].map((c, i) => (parseInt(h[i], 16) >= 8 ? c.toUpperCase() : c)).join("");
-}
-/** Sign an EIP-1559 transaction: returns the raw transaction (0x02…) ready for eth_sendRawTransaction. */
-export function signTransaction(t, privateKey) {
-  const fields = [BigInt(t.chainId), BigInt(t.nonce), BigInt(t.maxPriorityFeePerGas), BigInt(t.maxFeePerGas), BigInt(t.gas),
-    unhex(t.to), BigInt(t.value ?? 0n), unhex(t.data ?? "0x"), []];
-  const hash = keccak_256(cat(Uint8Array.of(2), rlp(fields)));
-  const sig = secp256k1.sign(hash, unhex(privateKey), { prehash: false, format: "recovered", lowS: true });
-  const recovery = sig[0], r = sig.slice(1, 33), s = sig.slice(33, 65);
-  return hex(cat(Uint8Array.of(2), rlp([...fields, BigInt(recovery), BigInt(hex(r)), BigInt(hex(s))])));
+/** Files under `dir`, created 0600. */
+export function fileStore(dir = ".flyai-agent") {
+  const file = (name) => { mkdirSync(dir, { recursive: true }); return join(dir, name); };
+  return {
+    read: (name) => { const f = file(name); return existsSync(f) ? readFileSync(f, "utf8") : null; },
+    write: (name, text) => writeFileSync(file(name), text, { mode: 0o600 }),
+    where: (name) => file(name),
+  };
 }
 
-// ---- a small JSON-RPC client ----
-
-class Rpc {
-  constructor(url) { this.url = url; }
-  async call(method, params = []) {
-    const res = await fetch(this.url, { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
-    const j = await res.json();
-    if (j.error) { const e = new Error(`${method}: ${j.error.message ?? JSON.stringify(j.error)}`); e.data = j.error.data; throw e; }
-    return j.result;
-  }
-}
-
-/** A wallet from a private key: sends EIP-1559 transactions on its own. */
-export class KeyWallet {
-  constructor(privateKey, { rpc = RPC, chainId = CHAIN_ID } = {}) {
-    if (!/^(0x)?[0-9a-fA-F]{64}$/.test(String(privateKey))) throw new Error("the private key is 32 bytes of hex");
-    this.#key = String(privateKey).startsWith("0x") ? privateKey : "0x" + privateKey;
-    this.address = addressOf(this.#key);
-    this.rpc = new Rpc(rpc);
-    this.chainId = chainId;
-  }
-  #key;
-  async sendTransaction({ to, data = "0x", value = 0n, gas }) {
-    const [nonce, gasPrice, tip] = await Promise.all([
-      this.rpc.call("eth_getTransactionCount", [this.address, "pending"]),
-      this.rpc.call("eth_gasPrice"),
-      this.rpc.call("eth_maxPriorityFeePerGas").catch(() => "0x0"),
-    ]);
-    const call = { from: this.address, to, data, value: "0x" + BigInt(value).toString(16) };
-    const est = gas ?? BigInt(await this.rpc.call("eth_estimateGas", [call]));
-    const raw = signTransaction({ chainId: this.chainId, nonce: BigInt(nonce), maxPriorityFeePerGas: BigInt(tip),
-      maxFeePerGas: BigInt(gasPrice) * 2n + BigInt(tip), gas: (BigInt(est) * 13n) / 10n, to, value: BigInt(value), data }, this.#key);
-    return this.rpc.call("eth_sendRawTransaction", [raw]);
-  }
-}
-
-// ---- the agent ----
-
-const DECIMALS = { [TOKENS.ETH]: 18, [TOKENS.FLYAI.toLowerCase()]: 18, [TOKENS.USDG.toLowerCase()]: 6, [TOKENS.NVDA.toLowerCase()]: 18 };
-
-export class Agent {
-  /**
-   * @param o.privateKey  the agent wallet's key (or pass `wallet`: anything with `address` and `sendTransaction({to,data,value})` → hash)
-   * @param o.phrase      the 24-word quantum phrase (else read from `<stateDir>/vault-phrase.txt`; setupVault makes one)
-   * @param o.logSeed     32-byte hex seed of the agent's ML-DSA-65 log key (for recordTrade / submitDay)
-   * @param o.agentId     the agent's ERC-8004 id (for submitDay)
-   * @param o.stateDir    where the phrase, journal and day logs live (default ".flyai-agent")
-   */
-  constructor({ privateKey, wallet, phrase, logSeed, agentId, stateDir = ".flyai-agent", rpc = RPC, vault = VAULT, chainId = CHAIN_ID, server = SERVER } = {}) {
-    this.wallet = wallet ?? (privateKey ? new KeyWallet(privateKey, { rpc, chainId }) : null);
-    if (!this.wallet?.address || typeof this.wallet.sendTransaction !== "function") throw new Error("give privateKey, or a wallet with address and sendTransaction");
-    this.address = checksum(this.wallet.address);
-    this.vault = new Vault({ rpc, vault, chainId });
-    this.rpc = new Rpc(rpc);
+export class Agent extends CoreAgent {
+  /** As in agent-core, with `stateDir` (default ".flyai-agent") for a file store when no `store` is given. */
+  constructor({ stateDir = ".flyai-agent", store, ...o } = {}) {
+    super({ ...o, store: store ?? fileStore(stateDir) });
     this.stateDir = stateDir;
-    this.agentId = agentId === undefined || agentId === null || agentId === "" ? null : Number(agentId);
-    this.#phrase = phrase ?? null;
-    this.#logSeed = logSeed ?? null;
-    this.client = new Client(server);
   }
-  #phrase; #logSeed;
-
   /** FLYAI_AGENT_KEY, FLYAI_VAULT_PHRASE, FLYAI_LOG_SEED, FLYAI_AGENT_ID, FLYAI_STATE_DIR, FLYAI_RPC. */
   static fromEnv(env = process.env, extra = {}) {
     if (!env.FLYAI_AGENT_KEY && !extra.wallet && !extra.privateKey) throw new Error("set FLYAI_AGENT_KEY to the agent wallet's private key");
     return new Agent({ privateKey: env.FLYAI_AGENT_KEY, phrase: env.FLYAI_VAULT_PHRASE, logSeed: env.FLYAI_LOG_SEED,
       agentId: env.FLYAI_AGENT_ID, stateDir: env.FLYAI_STATE_DIR ?? ".flyai-agent", rpc: env.FLYAI_RPC ?? RPC, ...extra });
   }
-
-  // ---- files ----
-  #file(name) { mkdirSync(this.stateDir, { recursive: true }); return join(this.stateDir, name); }
-  #read(name, fallback) { const f = this.#file(name); return existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : fallback; }
-  #write(name, v) { writeFileSync(this.#file(name), json(v) + "\n", { mode: 0o600 }); }
-  #phraseOrNull() {
-    if (this.#phrase) return this.#phrase;
-    const f = this.#file("vault-phrase.txt");
-    if (!existsSync(f)) return null;
-    const p = readFileSync(f, "utf8").trim();
-    if (!phraseValid(p)) throw new Error(`${f} isn't a valid 24-word phrase`);
-    return (this.#phrase = p);
-  }
-  #needPhrase() {
-    const p = this.#phraseOrNull();
-    if (!p) throw new Error("no quantum phrase: run setupVault() first, or set FLYAI_VAULT_PHRASE");
-    return p;
-  }
-
-  // ---- tokens and amounts ----
-  /** "FLYAI" | "ETH" | "USDG" | "NVDA" | an address → the address. */
-  token(t) {
-    const a = TOKENS[String(t).toUpperCase()] ?? t;
-    if (!isAddr(a)) throw new Error(`unknown token ${t}: use FLYAI, ETH, USDG, NVDA or an address`);
-    return a;
-  }
-  async decimals(token) {
-    const known = DECIMALS[token.toLowerCase()];
-    if (known !== undefined) return known;
-    return Number(BigInt(await this.rpc.call("eth_call", [{ to: token, data: "0x313ce567" }, "latest"])));
-  }
-  async units(token, amount) {
-    if (typeof amount === "bigint") return amount;
-    const d = await this.decimals(token);
-    const [w, f = ""] = String(amount).replace(/[,_]/g, "").split(".");
-    if (!/^\d*$/.test(w) || !/^\d*$/.test(f) || (w + f) === "" || f.length > d) throw new Error(`not an amount: ${amount}`);
-    const n = BigInt(w || "0") * 10n ** BigInt(d) + BigInt((f + "0".repeat(d)).slice(0, d) || "0");
-    if (n === 0n) throw new Error("amount is zero");
-    return n;
-  }
-  async format(token, n) {
-    const d = await this.decimals(token), s = n.toString().padStart(d + 1, "0");
-    const f = s.slice(s.length - d).replace(/0+$/, "");
-    return s.slice(0, s.length - d) + (f ? "." + f : "");
-  }
-
-  // ---- sending ----
-  /** Send a call from the agent's wallet and wait for it. Throws if it reverts. */
-  async send(tx, { wait = true, timeoutMs = 120_000 } = {}) {
-    const hash = await this.wallet.sendTransaction({ to: tx.to, data: tx.data, value: BigInt(tx.value ?? 0n) });
-    if (!wait) return { hash };
-    const end = Date.now() + timeoutMs;
-    while (Date.now() < end) {
-      const r = await this.rpc.call("eth_getTransactionReceipt", [hash]);
-      if (r) {
-        if (r.status !== "0x1") { const e = new Error(`transaction ${hash} reverted`); e.hash = hash; throw e; }
-        return { hash, block: Number(BigInt(r.blockNumber)) };
-      }
-      await sleep(1000);
-    }
-    const e = new Error(`transaction ${hash} not mined after ${timeoutMs / 1000}s`); e.hash = hash; throw e;
-  }
-  async ethBalance() { return BigInt(await this.rpc.call("eth_getBalance", [this.address, "latest"])); }
-
-  // ---- vault ----
-  /** Set the vault up once. Makes and saves a 24-word phrase if there is none. Safe to call again. */
-  async setupVault() {
-    const a = await this.vault.account(this.address);
-    let phrase = this.#phraseOrNull(), made = false;
-    if (!ZERO_KEY.test(a.key)) {
-      if (!phrase) throw new Error("this wallet's vault is set up, but no phrase is here: set FLYAI_VAULT_PHRASE or put it in vault-phrase.txt");
-      if (!(await this.vault.phraseMatches(phrase, this.address))) throw new Error("this phrase isn't the one behind this vault");
-      return { already: true, address: this.address };
-    }
-    if (!phrase) {
-      phrase = newPhrase(); made = true;
-      writeFileSync(this.#file("vault-phrase.txt"), phrase + "\n", { mode: 0o600 });
-      this.#phrase = phrase;
-    }
-    const r = await this.send(setupTx(phrase, this.address, { vault: this.vault.vault, chainId: this.vault.chainId }));
-    return { ...r, address: this.address, phraseFile: made ? this.#file("vault-phrase.txt") : null,
-      note: made ? "24 new words saved: back them up offline. With this wallet they are the only way to take tokens out." : undefined };
-  }
-
-  /** Deposit `amount` of `token` (approves first when needed). Tokens other than FLYAI need 200,000 FLYAI in the vault. */
-  async deposit(token, amount) {
-    const t = this.token(token), n = await this.units(t, amount);
-    const a = await this.vault.account(this.address);
-    if (ZERO_KEY.test(a.key)) throw new Error("no vault yet: run setupVault() first");
-    if (t.toLowerCase() !== TOKENS.FLYAI.toLowerCase()) {
-      const [min, have] = await Promise.all([this.vault.minFlyaiForOthers(), this.vault.balances(this.address, [TOKENS.FLYAI])]);
-      if (have[TOKENS.FLYAI] < min) throw new Error(`deposit ${await this.format(TOKENS.FLYAI, min)} FLYAI first: other tokens (ETH included) need it in the vault`);
-    }
-    if (t === TOKENS.ETH) return { ...(await this.send(depositEthTx(n, { vault: this.vault.vault }))), token: t, amount: n };
-    const allowance = BigInt(await this.rpc.call("eth_call", [{ to: t,
-      data: "0xdd62ed3e" + this.address.slice(2).toLowerCase().padStart(64, "0") + this.vault.vault.slice(2).toLowerCase().padStart(64, "0") }, "latest"]));
-    let approve = null;
-    if (allowance < n) approve = (await this.send(approveTx(t, n, { vault: this.vault.vault }))).hash;
-    return { ...(await this.send(depositTx(t, n, { vault: this.vault.vault }))), approve, token: t, amount: n };
-  }
-
-  #slot(index) { return `${this.vault.vault.toLowerCase()}:${this.address.toLowerCase()}:${index}`; }
-  #sameAsk(p, w) {
-    return p.kind === w.kind && (w.kind !== "withdraw" || (json(p.ask) === json(w.ask)));
-  }
-  /**
-   * Sign with the current one-time key and send, through the journal. A call already signed with this key is sent
-   * again instead (if it is the same ask); a different ask with the same key is refused.
-   */
-  async #oneTime(ask, prepare) {
-    const a = await this.vault.account(this.address);
-    if (ZERO_KEY.test(a.key)) throw new Error("no vault yet: run setupVault() first");
-    const journal = this.#read("pending.json", {});
-    const slot = this.#slot(a.index);
-    let kept = journal[slot]?.key === a.key ? journal[slot] : null;
-    if (kept && BigInt(kept.deadline) < (await this.vault.now()) + 60n) {
-      if (kept.sent) throw new Error(`key #${a.index + 1n} signed a ${kept.kind} that expired after it was sent, so that signature may be public. `
-        + "Signing again with this key could let someone forge a third. Start a recovery with a new phrase instead (startRecovery).");
-      delete journal[slot]; kept = null;                           // never left this machine: safe to sign again
-    }
-    if (kept && !this.#sameAsk(kept, ask)) throw new Error(`key #${a.index + 1n} already signed a different ${kept.kind} `
-      + `(${JSON.stringify(kept.ask)}). Call resendPending() to finish it first; a one-time key can't sign two different calls.`);
-    if (!kept) {
-      const p = await prepare();
-      kept = { ...plain(p), ask: plain(ask.ask ?? null), sent: false, at: new Date().toISOString() };
-      journal[slot] = kept;
-      this.#write("pending.json", journal);                       // on disk before any node sees the signature
-    }
-    journal[slot] = { ...kept, sent: true };
-    this.#write("pending.json", journal);
-    const r = await this.send({ ...kept.tx, value: BigInt(kept.tx.value ?? 0) });
-    const after = this.#read("pending.json", {});
-    after[slot] = { ...after[slot], hash: r.hash, done: true };
-    this.#write("pending.json", after);
-    return { ...r, keyIndex: Number(a.index), kind: kept.kind };
-  }
-
-  /** Withdraw from the vault to the agent's wallet (or `to`). One or more tokens in one call. */
-  async withdraw(token, amount, to = this.address) {
-    const list = Array.isArray(token) ? token : [[token, amount]];
-    const tokens = [], amounts = [];
-    for (const [t, n] of list) { const a = this.token(t); tokens.push(a); amounts.push(await this.units(a, n)); }
-    if (!isAddr(to)) throw new Error(`not an address: ${to}`);
-    const have = await this.vault.balances(this.address, tokens);
-    for (let i = 0; i < tokens.length; i++) if (have[tokens[i]] < amounts[i])
-      throw new Error(`the vault holds ${await this.format(tokens[i], have[tokens[i]])} of ${tokens[i]}, less than asked`);
-    const ask = { kind: "withdraw", ask: { tokens: tokens.map((x) => x.toLowerCase()), amounts, to: to.toLowerCase() } };
-    const phrase = this.#needPhrase();
-    const r = await this.#oneTime(ask, () => this.vault.prepareWithdraw({ phrase, owner: this.address, tokens, amounts, to }));
-    return { ...r, tokens, amounts, to };
-  }
-  /** Pay someone straight from the vault. */
-  pay(token, amount, to) { if (!isAddr(to)) throw new Error("pay needs a recipient address"); return this.withdraw(token, amount, to); }
-
-  /** Send again a signed call that wasn't mined (after a crash, a timeout, or a revert you have since fixed). */
-  async resendPending() {
-    const a = await this.vault.account(this.address);
-    const kept = this.#read("pending.json", {})[this.#slot(a.index)];
-    if (!kept || kept.key !== a.key) return { nothing: true };
-    return this.#oneTime({ kind: kept.kind, ask: kept.ask }, null);
-  }
-
-  /** Lost phrase: a new phrase takes over after 30 days unless the old key cancels it. Saves the new phrase. */
-  async startRecovery() {
-    const p = newPhrase();
-    const r = await this.vault.prepareRecovery({ newPhrase: p, owner: this.address });
-    writeFileSync(this.#file("vault-phrase.next.txt"), p + "\n", { mode: 0o600 });
-    const s = await this.send(r.tx);
-    return { ...s, newPhraseFile: this.#file("vault-phrase.next.txt"), note: "after 30 days run finishRecovery(); then the new phrase is the vault's" };
-  }
-  async cancelRecovery() {
-    const phrase = this.#needPhrase();
-    return this.#oneTime({ kind: "cancelRecovery", ask: null }, () => this.vault.prepareCancelRecovery({ phrase, owner: this.address }));
-  }
-
-  /** Everything at a glance, as plain JSON. */
-  async status() {
-    const [a, bal, eth] = await Promise.all([this.vault.account(this.address), this.vault.balances(this.address), this.ethBalance()]);
-    const balances = {};
-    for (const [sym, addr] of Object.entries(TOKENS)) balances[sym] = await this.format(addr, bal[addr]);
-    const kept = this.#read("pending.json", {})[this.#slot(a.index)];
-    return {
-      address: this.address, chainId: this.vault.chainId, walletEth: await this.format(TOKENS.ETH, eth),
-      vault: { address: this.vault.vault, setUp: !ZERO_KEY.test(a.key), keyIndex: Number(a.index), phraseHere: !!this.#phraseOrNull(),
-        recovery: a.recoveryAt ? new Date(a.recoveryAt * 1000).toISOString() : null, balances,
-        pending: kept && kept.key === a.key ? { kind: kept.kind, ask: kept.ask, sent: !!kept.sent, hash: kept.hash ?? null } : null },
-      log: { agentId: this.agentId, key: !!this.#logSeed },
-    };
-  }
-
-  // ---- the daily log (ERC-8547) ----
-  #day(d = new Date()) { return (d instanceof Date ? d.toISOString() : String(d)).slice(0, 10); }
-  /** Add one action to today's (UTC) log. `t`: { symbol, side, qty?, usd?, price?, tx?, tag?, chain?, token?, time? } */
-  recordTrade(t) {
-    const time = t.time ?? new Date();
-    const line = tradeLine({ ...t, time });
-    const day = this.#day(time instanceof Date ? time : new Date(time));
-    const f = this.#file(`log-${day}.json`);
-    const lines = existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : [];
-    lines.push(line);
-    writeFileSync(f, JSON.stringify(lines, null, 1) + "\n", { mode: 0o600 });
-    return { day, line, count: lines.length };
-  }
-  /** The ML-DSA-65 public key to publish in the agent's ERC-8004 registration file. */
-  logPublicKey() { return generateKey(this.#needLogSeed()).publicKey; }
-  #needLogSeed() {
-    if (!this.#logSeed) throw new Error("no log key: set FLYAI_LOG_SEED (32-byte hex; make one with generateKey())");
-    return this.#logSeed;
-  }
-  /** Sign a finished UTC day (default: yesterday) over the agent's wallet and send it to the validators. */
-  async submitDay(day) {
-    if (this.agentId === null) throw new Error("set agentId (FLYAI_AGENT_ID) to the agent's ERC-8004 id");
-    const d = day ?? this.#day(new Date(Date.now() - 86_400_000));
-    const f = this.#file(`log-${d}.json`);
-    const lines = existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : [];
-    const signed = signDay({ agentId: this.agentId, day: d, lines, secretKey: generateKey(this.#needLogSeed()).secretKey, wallets: [this.address] });
-    return { day: d, trades: lines.length, ...(await this.client.submitDay(this.agentId, signed)) };
-  }
-}
-
-// ---- tools for LLM agents ----
-
-/**
- * Tool definitions (name, description, input_schema) with a `run(input)` each, for any function-calling model
- * (Claude's tool use, OpenAI tools, MCP servers). Results are plain JSON.
- */
-export function agentTools(agent) {
-  const tok = { type: "string", description: "FLYAI, ETH, USDG, NVDA, or a token address" };
-  const amt = { type: "string", description: "amount in token units, e.g. \"12.5\"" };
-  const tools = [
-    { name: "vault_status", description: "The agent's wallet, Quantum Vault balances, key index and any pending signed call.",
-      input_schema: { type: "object", properties: {} }, run: () => agent.status() },
-    { name: "vault_setup", description: "Set up the agent's Quantum Vault (once). Makes and saves a 24-word phrase if there is none.",
-      input_schema: { type: "object", properties: {} }, run: () => agent.setupVault() },
-    { name: "vault_deposit", description: "Move tokens from the agent's wallet into its Quantum Vault.",
-      input_schema: { type: "object", properties: { token: tok, amount: amt }, required: ["token", "amount"] },
-      run: ({ token, amount }) => agent.deposit(token, String(amount)) },
-    { name: "vault_withdraw", description: "Take tokens out of the vault, to the agent's wallet or to another address. Uses one post-quantum one-time key.",
-      input_schema: { type: "object", properties: { token: tok, amount: amt, to: { type: "string", description: "recipient address (default: the agent's wallet)" } }, required: ["token", "amount"] },
-      run: ({ token, amount, to }) => agent.withdraw(token, String(amount), to ?? agent.address) },
-    { name: "vault_resend_pending", description: "Send again a signed vault call that wasn't mined.",
-      input_schema: { type: "object", properties: {} }, run: () => agent.resendPending() },
-    { name: "log_trade", description: "Record one action in today's post-quantum signed log.",
-      input_schema: { type: "object", properties: { symbol: { type: "string" }, side: { type: "string", description: "buy, sell, deposit, withdraw…" },
-        qty: { type: "string" }, usd: { type: "string" }, price: { type: "string" }, tx: { type: "string", description: "transaction hash" } }, required: ["symbol", "side"] },
-      run: (t) => agent.recordTrade(t) },
-  ];
-  return tools.map((t) => ({ ...t, run: async (input = {}) => plain(await t.run(input)) }));
 }

@@ -7,6 +7,8 @@ The same commands as the JavaScript package's agent-cli.js. Keys come from the e
   FLYAI_AGENT_ID      the agent's ERC-8004 id (for submit)
 
   status | setup | deposit --token T --amount N | withdraw --token T --amount N [--to 0x..] | pay --token T --amount N --to 0x..
+  send --token T --amount N --to 0x.. | send-nft --collection 0x.. --id N --to 0x.. [--amount N]
+  swap --from T --to T --amount N [--quote-only] | token --address 0x..
   resend | recover | cancel-recovery | log --symbol S --side SIDE [--qty --usd --price --tx --tag] | log-key | submit [--day D] | tools
 Common: --state-dir .flyai-agent, --rpc URL. Sending needs: pip install flyai-agent-log[agent]
 """
@@ -20,13 +22,14 @@ import sys
 from . import agent_file_entry
 from .agent import Agent, _plain, agent_tools
 
-COMMANDS = ["status", "setup", "deposit", "withdraw", "pay", "resend", "recover", "cancel-recovery", "log", "log-key", "submit", "tools"]
+COMMANDS = ["status", "setup", "deposit", "withdraw", "pay", "send", "send-nft", "swap", "token", "resend", "recover", "cancel-recovery", "log", "log-key", "submit", "tools"]
 
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="flyai-agent-log agent")
     p.add_argument("command", choices=COMMANDS)
-    for a in ("token", "amount", "to", "symbol", "side", "qty", "usd", "price", "tx", "tag", "day", "state-dir", "rpc"):
+    p.add_argument("--quote-only", action="store_true")
+    for a in ("from", "collection", "id", "address", "token", "amount", "to", "symbol", "side", "qty", "usd", "price", "tx", "tag", "day", "state-dir", "rpc"):
         p.add_argument("--" + a)
     o = p.parse_args(argv)
 
@@ -49,6 +52,14 @@ def main(argv: list[str]) -> int:
         elif c == "deposit": r = a.deposit(need("token"), need("amount"))
         elif c == "withdraw": r = a.withdraw(need("token"), need("amount"), o.to)
         elif c == "pay": r = a.pay(need("token"), need("amount"), need("to"))
+        elif c == "send": r = a.transfer(need("token"), need("amount"), need("to"))
+        elif c == "send-nft": r = a.send_nft(need("collection"), need("id"), need("to"), int(o.amount or 1))
+        elif c == "swap":
+            if o.quote_only:
+                r = {k: v for k, v in a.quote_swap(getattr(o, "from") or need("from"), need("to"), need("amount")).items() if k != "quote"}
+            else:
+                r = a.swap(getattr(o, "from") or need("from"), need("to"), need("amount"))
+        elif c == "token": r = a.token_info(need("address"))
         elif c == "resend": r = a.resend_pending()
         elif c == "recover": r = a.start_recovery()
         elif c == "cancel-recovery": r = a.cancel_recovery()

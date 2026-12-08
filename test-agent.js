@@ -33,7 +33,7 @@ threw = false; try { await agent.units(agent.token("USDG"), "1.0000001"); } catc
 check("too many decimals is refused", threw);
 check("format", (await agent.format(agent.token("USDG"), 1_500_000n)) === "1.5");
 const tools = agentTools(agent);
-check("tools", tools.length === 6 && tools.every((t) => t.name && t.description && t.input_schema?.type === "object" && typeof t.run === "function"), tools.map((t) => t.name).join(","));
+check("tools", tools.length === 8 && tools.every((t) => t.name && t.description && t.input_schema?.type === "object" && typeof t.run === "function"), tools.map((t) => t.name).join(","));
 
 console.log(failed ? `${failed} FAILED` : "all agent checks passed");
 process.exit(failed ? 1 : 0);

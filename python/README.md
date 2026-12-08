@@ -249,6 +249,24 @@ Or pass a wallet of your own: `new Agent({ wallet })`, where `wallet` has `addre
 `sendTransaction({ to, data, value })` returning the hash (a viem `WalletClient` in a two-line wrapper, a hardware
 wallet, a smart account's executor). In Python, `wallet=` with `.address` and `.send_transaction(tx)`.
 
+**The wallet itself.** Besides the vault, the agent can use its own wallet directly:
+
+| | JavaScript | Python |
+|---|---|---|
+| Send ETH or a token | `transfer("USDG", "5", "0x…")` | `transfer("USDG", "5", "0x…")` |
+| Send an NFT | `sendNft(collection, id, to)` (ERC-721, or ERC-1155 with an amount) | `send_nft(collection, id, to)` |
+| Swap | `swap("ETH", "USDG", "0.01")`, or `quoteSwap` first | `swap(...)`, `quote_swap(...)` |
+| Read | `balanceOf(token)`, `tokenInfo(address)` | `balance_of`, `token_info` |
+
+Swaps go through [Relay](https://relay.link). Every transaction in a route is checked before it's sent: only Relay's
+contracts are called, and only the token you pay with is approved, for no more than you pay. Relay's routes are
+short-lived, so a quote older than 10 seconds is fetched again, and the swap is refused if the new one gives more than
+1% less (`maxDrop`).
+
+**In a browser.** `flyai-agent-log/agent-core` is the same `Agent` without Node's file system: give it a store, such as
+`localStorageStore()`. [`examples/wallet`](https://github.com/alextitonis/flyai-sdk/tree/main/examples/wallet) is a Next.js test wallet built on it, with holdings, NFTs,
+send, swap and the vault, and no MetaMask needed.
+
 Amounts are decimal strings in token units (`"1.5"`) or base units (`1500000000000000000n`). Tokens are `FLYAI`, `ETH`,
 `USDG`, `NVDA` or an address. Other tokens than FLYAI (ETH included) need 200,000 FLYAI in the vault first.
 
@@ -265,7 +283,7 @@ ERC-8004 registration file (see [Steps](#steps)).
 
 **Tools for LLM agents.** `agentTools(agent)` (Python: `agent_tools(agent)`) returns tool definitions with `name`,
 `description` and `input_schema`, plus a `run(input)` each: `vault_status`, `vault_setup`, `vault_deposit`,
-`vault_withdraw`, `vault_resend_pending`, `log_trade`. Hand them to Claude's tool use, OpenAI tools, or an MCP server.
+`vault_withdraw`, `wallet_send`, `swap`, `vault_resend_pending`, `log_trade`. Hand them to Claude's tool use, OpenAI tools, or an MCP server.
 
 **Command line** (JSON out, keys from the environment):
 
@@ -275,11 +293,13 @@ flyai-agent-log agent setup
 flyai-agent-log agent deposit  --token FLYAI --amount 250000
 flyai-agent-log agent withdraw --token ETH --amount 0.01 [--to 0x…]
 flyai-agent-log agent pay      --token USDG --amount 5 --to 0x…
+flyai-agent-log agent send     --token ETH --amount 0.01 --to 0x…
+flyai-agent-log agent swap     --from ETH --to USDG --amount 0.01 [--quote-only]
 flyai-agent-log agent log      --symbol FLYAI --side buy --qty 100 --tx 0x…
 flyai-agent-log agent submit   [--day YYYY-MM-DD]
 ```
 
-Plus `resend`, `recover`, `cancel-recovery`, `log-key` and `tools`.
+Plus `send-nft`, `token`, `resend`, `recover`, `cancel-recovery`, `log-key` and `tools`.
 
 **Claude Code.** [`SKILL.md`](https://github.com/alextitonis/flyai-sdk/blob/main/SKILL.md) teaches Claude Code to use the agent. Copy it to
 `.claude/skills/flyai-agent/SKILL.md` in your project (or `~/.claude/skills/flyai-agent/` for every project).

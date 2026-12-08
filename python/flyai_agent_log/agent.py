@@ -23,6 +23,8 @@ from __future__ import annotations
 import json
 import os
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,6 +39,26 @@ _DECIMALS = {TOKENS["ETH"]: 18, TOKENS["FLYAI"].lower(): 18, TOKENS["USDG"].lowe
 def _is_addr(a) -> bool:
     s = str(a)
     return len(s) == 42 and s.startswith("0x") and all(c in "0123456789abcdefABCDEF" for c in s[2:])
+
+
+RELAY = "https://api.relay.link"
+
+
+def _word(v) -> str:
+    if isinstance(v, str) and v.startswith("0x") and len(v) == 42:
+        return v[2:].lower().rjust(64, "0")
+    return format(int(v), "x").rjust(64, "0")
+
+
+def _abi_string(r) -> str:
+    h = str(r or "0x")[2:]
+    if len(h) == 64:
+        return bytes.fromhex(h).replace(b"\x00", b"").decode("utf-8", "replace")
+    if len(h) < 128:
+        return ""
+    off = int(h[:64], 16) * 2
+    n = int(h[off:off + 64], 16)
+    return bytes.fromhex(h[off + 64:off + 64 + n * 2]).decode("utf-8", "replace")
 
 
 def checksum(a: str) -> str:
@@ -95,7 +117,7 @@ class KeyWallet:
 class Agent:
     def __init__(self, private_key: str | None = None, wallet=None, phrase: str | None = None, log_seed: str | None = None,
                  agent_id: int | None = None, state_dir: str = ".flyai-agent", rpc: str = RPC, vault: str = VAULT,
-                 chain_id: int = CHAIN_ID, server: str = SERVER):
+                 chain_id: int = CHAIN_ID, server: str = SERVER, relay: str = RELAY):
         self.wallet = wallet or (KeyWallet(private_key, rpc, chain_id) if private_key else None)
         if not self.wallet or not getattr(self.wallet, "address", None) or not hasattr(self.wallet, "send_transaction"):
             raise ValueError("give private_key, or a wallet with address and send_transaction")
@@ -106,6 +128,7 @@ class Agent:
         self._phrase = phrase
         self._log_seed = log_seed
         self.client = Client(server)
+        self.relay = relay
 
     @classmethod
     def from_env(cls, env=None, **extra) -> "Agent":
@@ -202,6 +225,152 @@ class Agent:
 
     def eth_balance(self) -> int:
         return int(self.vault._rpc("eth_getBalance", [self.address, "latest"]), 16)
+
+    # ---- the wallet itself: balances, sending tokens and NFTs, swapping ----
+    def _eth_call(self, to: str, data: str) -> str:
+        r = self.vault._rpc("eth_call", [{"to": to, "data": data}, "latest"])
+        return "0x0" if r in (None, "0x") else r
+
+    def balance_of(self, token, who: str | None = None) -> int:
+        """Balance of `token` in a wallet (default: the agent's), in base units. ETH is "ETH" or address 0."""
+        t, who = self.token(token), who or self.address
+        if t == TOKENS["ETH"]:
+            return int(self.vault._rpc("eth_getBalance", [who, "latest"]), 16)
+        return int(self._eth_call(t, "0x70a08231" + _word(who)), 16)
+
+    def token_info(self, token) -> dict:
+        """{address, name, symbol, decimals} of an ERC-20 (or ETH)."""
+        t = self.token(token)
+        if t == TOKENS["ETH"]:
+            return {"address": t, "name": "Ether", "symbol": "ETH", "decimals": 18}
+        def text(sel):
+            try:
+                return _abi_string(self.vault._rpc("eth_call", [{"to": t, "data": sel}, "latest"]))
+            except Exception:
+                return ""
+        name, symbol = text("0x06fdde03"), text("0x95d89b41")
+        try:
+            decimals = self.decimals(t)
+        except Exception:
+            decimals = None
+        if decimals is None or (not name and not symbol):
+            raise ValueError(f"{t} doesn't look like an ERC-20 token")
+        return {"address": checksum(t), "name": name, "symbol": symbol, "decimals": decimals}
+
+    def transfer(self, token, amount, to: str) -> dict:
+        """Send ETH or an ERC-20 from the agent's wallet (not the vault)."""
+        if not _is_addr(to):
+            raise ValueError(f"not an address: {to}")
+        t = self.token(token)
+        n = self.units(t, amount)
+        have = self.balance_of(t)
+        if have < n:
+            raise ValueError(f"the wallet holds {self.format(t, have)}, less than {self.format(t, n)}")
+        tx = {"to": to, "data": "0x", "value": n} if t == TOKENS["ETH"] else {"to": t, "data": "0xa9059cbb" + _word(to) + _word(n), "value": 0}
+        return {**self.send(tx), "token": t, "amount": n, "to": to}
+
+    def is_erc1155(self, collection: str) -> bool:
+        try:
+            return int(self._eth_call(collection, "0x01ffc9a7" + "d9b67a26".ljust(64, "0")), 16) == 1
+        except Exception:
+            return False
+
+    def send_nft(self, collection: str, token_id, to: str, amount: int = 1) -> dict:
+        """Send an NFT from the agent's wallet: ERC-721, or `amount` of an ERC-1155 id (safe transfer functions)."""
+        if not _is_addr(collection) or not _is_addr(to):
+            raise ValueError("collection and to are addresses")
+        i, n = int(token_id), int(amount)
+        if self.is_erc1155(collection):
+            have = int(self._eth_call(collection, "0x00fdd58e" + _word(self.address) + _word(i)), 16)
+            if have < n:
+                raise ValueError(f"the wallet holds {have} of id {i}")
+            data = "0xf242432a" + _word(self.address) + _word(to) + _word(i) + _word(n) + _word(0xa0) + _word(0)
+            return {**self.send({"to": collection, "data": data, "value": 0}), "standard": "ERC-1155", "collection": collection, "id": i, "amount": n, "to": to}
+        owner = "0x" + self._eth_call(collection, "0x6352211e" + _word(i))[-40:]
+        if owner.lower() != self.address.lower():
+            raise ValueError(f"the wallet doesn't own #{i} of {collection}")
+        data = "0x42842e0e" + _word(self.address) + _word(to) + _word(i)
+        return {**self.send({"to": collection, "data": data, "value": 0}), "standard": "ERC-721", "collection": collection, "id": i, "to": to}
+
+    def _relay(self, path: str, body=None):
+        req = urllib.request.Request(self.relay + path, method="GET" if body is None else "POST",
+                                     headers={"content-type": "application/json", "user-agent": "flyai-agent-log"},
+                                     data=None if body is None else json.dumps(body).encode())
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read()).get("message")
+            except Exception:
+                msg = None
+            raise RuntimeError(f"no swap route: {msg or e.code}") from None
+
+    def quote_swap(self, frm, to, amount, app_fee: dict | None = None) -> dict:
+        """A swap quote on Robinhood Chain through Relay (https://relay.link). Nothing is sent. app_fee: {recipient, bps}."""
+        tin, tout = self.token(frm), self.token(to)
+        n = self.units(tin, amount)
+        body = {"user": self.address, "recipient": self.address, "originChainId": self.vault.chain_id, "destinationChainId": self.vault.chain_id,
+                "originCurrency": tin, "destinationCurrency": tout, "amount": str(n), "tradeType": "EXACT_INPUT"}
+        if app_fee:
+            body["appFees"] = [{"recipient": app_fee["recipient"], "fee": str(app_fee["bps"])}]
+        q = self._relay("/quote", body)
+        if not q.get("steps"):
+            raise RuntimeError(f"no swap route: {q.get('message')}")
+        out = (q.get("details") or {}).get("currencyOut") or {}
+        return {"from": tin, "to": tout, "amount_in": n, "amount_out": int(out.get("amount") or 0), "amount_out_text": out.get("amountFormatted"),
+                "quote": q, "at": time.time(), "app_fee": app_fee}
+
+    def _check_relay(self, q: dict) -> list[dict]:
+        chains = self._relay("/chains").get("chains") or []
+        c = next((x for x in chains if int(x.get("id", 0)) == self.vault.chain_id), None)
+        if not c:
+            raise RuntimeError("Relay doesn't list this chain")
+        k = c.get("contracts") or {}
+        calls = {a.lower() for a in [k.get("approvalProxy"), k.get("erc20Router"), k.get("relayReceiver"), *(k.get("v3") or {}).values(),
+                                     *[(v or {}).get("depository") for v in (c.get("protocol") or {}).values()]] if a}
+        solvers = {a.lower() for a in c.get("solverAddresses") or []}
+        native_in, txs = q["from"] == TOKENS["ETH"], []
+        for step in q["quote"]["steps"]:
+            if step.get("kind") != "transaction":
+                raise RuntimeError(f"unexpected swap step: {step.get('kind')}")
+            for it in step.get("items") or []:
+                d = it.get("data") or {}
+                to, data, value = str(d.get("to") or "").lower(), str(d.get("data") or "0x"), int(d.get("value") or 0)
+                if int(d.get("chainId") or self.vault.chain_id) != self.vault.chain_id:
+                    raise RuntimeError("the swap has a transaction on another chain")
+                if value > (q["amount_in"] if native_in else 0):
+                    raise RuntimeError("the swap would send more ETH than you pay")
+                if data[:10].lower() == "0x095ea7b3":
+                    spender, allowance = "0x" + data[34:74].lower(), int(data[74:138], 16)
+                    if to != q["from"].lower() or spender not in calls or allowance > q["amount_in"]:
+                        raise RuntimeError("the swap asks for an unexpected approve")
+                elif to not in calls and not (to in solvers and data == "0x" and native_in):
+                    raise RuntimeError(f"the swap calls {to}, not one of Relay's contracts")
+                txs.append({"to": d["to"], "data": data, "value": value})
+        if not txs:
+            raise RuntimeError("the swap has no transactions")
+        return txs
+
+    def swap(self, frm, to, amount, quoted: dict | None = None, max_drop: float = 0.01, app_fee: dict | None = None) -> dict:
+        """Swap through Relay. Every transaction in the quote is checked (only Relay's contracts, only the input token
+        approved). A `quoted` quote older than 10 seconds is fetched again; refused if it now gives more than `max_drop` less."""
+        q = quoted or self.quote_swap(frm, to, amount, app_fee)
+        if quoted and time.time() - q.get("at", 0) > 10:
+            fresh = self.quote_swap(q["from"], q["to"], q["amount_in"], q.get("app_fee") or app_fee)
+            if fresh["amount_out"] < q["amount_out"] * (1 - max_drop):
+                raise RuntimeError(f"the price moved: you'd now get {fresh['amount_out_text']} instead of {q['amount_out_text']}. Get a new quote")
+            q = fresh
+        hashes = []
+        for tx in self._check_relay(q):
+            try:
+                hashes.append(self.send(tx)["hash"])
+            except RuntimeError as e:
+                if "revert" not in str(e):
+                    raise
+                raise RuntimeError("the swap would fail on chain right now (the price moved, or the route expired): get a new quote"
+                                   + (" (the approve went through)" if hashes else "")) from None
+        return {"hashes": hashes, "from": q["from"], "to": q["to"], "amount_in": q["amount_in"], "amount_out": q["amount_out"], "amount_out_text": q["amount_out_text"]}
 
     # ---- vault ----
     def setup_vault(self) -> dict:
@@ -387,6 +556,12 @@ def agent_tools(agent: Agent) -> list[dict]:
          {"type": "object", "properties": {"token": tok, "amount": amt, "to": {"type": "string", "description": "recipient address (default: the agent's wallet)"}},
           "required": ["token", "amount"]},
          lambda i: agent.withdraw(i["token"], str(i["amount"]), i.get("to"))),
+        ("wallet_send", "Send ETH or a token from the agent's wallet (not the vault) to an address.",
+         {"type": "object", "properties": {"token": tok, "amount": amt, "to": {"type": "string", "description": "recipient address"}}, "required": ["token", "amount", "to"]},
+         lambda i: agent.transfer(i["token"], str(i["amount"]), i["to"])),
+        ("swap", "Swap tokens in the agent's wallet on Robinhood Chain (through Relay).",
+         {"type": "object", "properties": {"from": tok, "to": tok, "amount": {**amt, "description": "amount of `from` to sell, in token units"}}, "required": ["from", "to", "amount"]},
+         lambda i: agent.swap(i["from"], i["to"], str(i["amount"]))),
         ("vault_resend_pending", "Send again a signed vault call that wasn't mined.", none, lambda i: agent.resend_pending()),
         ("log_trade", "Record one action in today's post-quantum signed log.",
          {"type": "object", "properties": {"symbol": {"type": "string"}, "side": {"type": "string", "description": "buy, sell, deposit, withdraw…"},
