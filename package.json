@@ -1,7 +1,7 @@
 {
   "name": "flyai-agent-log",
-  "version": "0.5.0",
-  "description": "Post-quantum tools for Robinhood Chain: ML-DSA-65 signed trade logs for ERC-8004 agents (fly.ai validators) and fly.ai's Quantum Vault (WOTS+ one-time keys)",
+  "version": "0.6.0",
+  "description": "Post-quantum tools for AI agents on Robinhood Chain: ML-DSA-65 signed trade logs for ERC-8004 agents (fly.ai validators), fly.ai's Quantum Vault (WOTS one-time keys), and an Agent that sends its own vault transactions",
   "type": "module",
   "main": "index.js",
   "types": "index.d.ts",
@@ -13,11 +13,19 @@
     "./vault": {
       "types": "./vault.d.ts",
       "default": "./vault.js"
+    },
+    "./agent": {
+      "types": "./agent.d.ts",
+      "default": "./agent.js"
     }
   },
   "files": [
     "LICENSE",
     "README.md",
+    "SKILL.md",
+    "agent-cli.js",
+    "agent.d.ts",
+    "agent.js",
     "cli.js",
     "example.js",
     "index.d.ts",
@@ -28,7 +36,7 @@
     "vault.js"
   ],
   "scripts": {
-    "test": "node test.js && node test-vault.js"
+    "test": "node test.js && node test-vault.js && node test-agent.js"
   },
   "keywords": [
     "erc-8004",
@@ -39,10 +47,14 @@
     "fly.ai",
     "quantum-vault",
     "wots",
-    "hash-based-signatures"
+    "hash-based-signatures",
+    "ai-agents",
+    "agent-wallet",
+    "claude-code"
   ],
   "license": "MIT",
   "dependencies": {
+    "@noble/curves": "^2.5.0",
     "@noble/hashes": "^2.4.0",
     "@noble/post-quantum": "^0.7.1",
     "@scure/bip39": "^2.4.0"

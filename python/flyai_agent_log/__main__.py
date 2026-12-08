@@ -13,6 +13,7 @@ JavaScript package's cli.js.
   check    (--fly N | --agent ID) --day YYYY-MM-DD [--tamper trade|signature|root]   pull a published day and check every step
 Common: --server URL (default https://flyai-mine.fly.dev)
 Quantum Vault: `flyai-agent-log vault <command>` (see vault_cli.py)
+Agent (wallet + vault + log, sends its own transactions): `flyai-agent-log agent <command>` (see agent_cli.py)
 """
 from __future__ import annotations
 
@@ -42,11 +43,14 @@ def _out(v) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["agent"]:
+        from .agent_cli import main as agent_main
+        return agent_main(argv[1:])
     if argv[:1] == ["vault"]:
         from .vault_cli import main as vault_main
         return vault_main(argv[1:])
     p = argparse.ArgumentParser(prog="flyai-agent-log", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["keygen", "entry", "register", "sign", "submit", "send", "status", "verify", "check", "vault"])
+    p.add_argument("command", choices=["keygen", "entry", "register", "sign", "submit", "send", "status", "verify", "check", "vault", "agent"])
     p.add_argument("--key", default="agent-key.json")
     p.add_argument("--agent", type=int)
     p.add_argument("--fly", type=int)

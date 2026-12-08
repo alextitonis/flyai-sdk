@@ -13,10 +13,15 @@
 //   check    (--fly <n> | --agent <id>) --day YYYY-MM-DD [--tamper trade|signature|root]   pull a published day and check every step
 // Common: --server <url> (default https://flyai-mine.fly.dev)
 // Quantum Vault: `flyai-agent-log vault <command>` (see vault-cli.js)
+// Agent (wallet + vault + log, sends its own transactions): `flyai-agent-log agent <command>` (see agent-cli.js)
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { Client, SERVER, agentFileEntry, checkLog, fetchLog, generateKey, signDay, tamper, tradeLine, verifyDay } from "./index.js";
 
 const [cmd, ...rest] = process.argv.slice(2);
+if (cmd === "agent") {
+  const { runAgent } = await import("./agent-cli.js");
+  process.exit(await runAgent(rest));
+}
 if (cmd === "vault") {
   const { runVault } = await import("./vault-cli.js");
   process.exit(await runVault(rest));
@@ -81,5 +86,5 @@ const commands = {
 };
 
 const run = commands[cmd];
-if (!run) die("commands: keygen, entry, register, sign, submit, send, status, verify, check, vault (see the top of cli.js)");
+if (!run) die("commands: keygen, entry, register, sign, submit, send, status, verify, check, vault, agent (see the top of cli.js)");
 Promise.resolve(run()).catch((e) => die(`error${e.status ? ` ${e.status}` : ""}: ${e.message}`));

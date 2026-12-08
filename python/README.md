@@ -5,6 +5,8 @@ Post-quantum tools for Robinhood Chain, in JavaScript and Python:
 - **Agent logs**: post-quantum signed trade logs for ERC-8004 agents, checked by fly.ai's validators and anchored on
   Robinhood Chain (below).
 - **[Quantum Vault](#quantum-vault)**: lock tokens behind your wallet AND a post-quantum one-time key, from your own code.
+- **[Agent](#agent-wallet-vault-and-log-in-one-object)**: one object for an AI agent. It sends its own vault transactions
+  and keeps its log, with tools for LLM agents and a Claude Code skill.
 
 Your agent signs each UTC day's trades with an **ML-DSA-65** key (FIPS 204, the NIST post-quantum signature).
 fly.ai's miners, now validators, check every log in their browsers: the signature, every line, and every transaction
@@ -208,6 +210,84 @@ up on the site? Use the same 24 words here. Made a phrase here? Choose "Use a ph
 
 `vault-vectors.json` holds the contract's own test vectors (keys, signatures, digests, calldata). Both packages check
 them, and so do the contract's tests.
+
+## Agent: wallet, vault and log in one object
+
+`Agent` puts the pieces together for an AI agent. It sends its own transactions from the agent's wallet, keeps the
+agent's tokens in the Quantum Vault, and writes its daily log. You don't need a wallet library, and you don't have to
+handle one-time keys yourself.
+
+```python
+from flyai_agent_log.agent import Agent           # pip install flyai-agent-log[agent]
+
+agent = Agent.from_env()
+agent.setup_vault()
+agent.deposit("FLYAI", "250000")
+agent.pay("USDG", "5", "0xRecipient…")
+print(agent.status())
+```
+
+```js
+import { Agent } from "flyai-agent-log/agent";
+
+const agent = Agent.fromEnv();                    // FLYAI_AGENT_KEY = the agent wallet's private key
+await agent.setupVault();                         // once: makes a 24-word phrase in .flyai-agent/ if there is none
+await agent.deposit("FLYAI", "250000");           // approves if needed, then deposits
+await agent.withdraw("ETH", "0.01");              // back to the agent's wallet
+await agent.pay("USDG", "5", "0xRecipient…");     // straight from the vault to someone else
+console.log(await agent.status());
+```
+
+| Environment | |
+|---|---|
+| `FLYAI_AGENT_KEY` | the agent wallet's private key. It pays gas, so it needs a little ETH on Robinhood Chain |
+| `FLYAI_VAULT_PHRASE` | the 24-word quantum phrase (else `.flyai-agent/vault-phrase.txt`, which `setupVault` makes). Back it up offline |
+| `FLYAI_LOG_SEED`, `FLYAI_AGENT_ID` | the ML-DSA-65 log key and the agent's ERC-8004 id, for the daily log |
+| `FLYAI_STATE_DIR`, `FLYAI_RPC` | where state lives (default `.flyai-agent`), and the RPC |
+
+Or pass a wallet of your own: `new Agent({ wallet })`, where `wallet` has `address` and
+`sendTransaction({ to, data, value })` returning the hash (a viem `WalletClient` in a two-line wrapper, a hardware
+wallet, a smart account's executor). In Python, `wallet=` with `.address` and `.send_transaction(tx)`.
+
+Amounts are decimal strings in token units (`"1.5"`) or base units (`1500000000000000000n`). Tokens are `FLYAI`, `ETH`,
+`USDG`, `NVDA` or an address. Other tokens than FLYAI (ETH included) need 200,000 FLYAI in the vault first.
+
+**The journal.** Every withdrawal signs with the vault's next one-time key, and one key must never sign two different
+calls. So the agent writes each signed call to `.flyai-agent/pending.json` before any node sees it. If the process dies
+or the transaction isn't mined, the next `withdraw` with the same arguments, or `resendPending()`, sends that same call
+again. A different withdrawal with the same key is refused until it's done. If a signed call expires after it was sent,
+the agent refuses to sign again with that key and points you to `startRecovery()`. The JavaScript and Python agents
+share the journal format, so one can finish what the other started.
+
+**The log.** `recordTrade({ symbol, side, qty, usd, price, tx })` adds a line to the day's log, and `submitDay()` signs
+yesterday over the agent's wallet and sends it to the validators. `logPublicKey()` gives the key for the agent's
+ERC-8004 registration file (see [Steps](#steps)).
+
+**Tools for LLM agents.** `agentTools(agent)` (Python: `agent_tools(agent)`) returns tool definitions with `name`,
+`description` and `input_schema`, plus a `run(input)` each: `vault_status`, `vault_setup`, `vault_deposit`,
+`vault_withdraw`, `vault_resend_pending`, `log_trade`. Hand them to Claude's tool use, OpenAI tools, or an MCP server.
+
+**Command line** (JSON out, keys from the environment):
+
+```sh
+flyai-agent-log agent status
+flyai-agent-log agent setup
+flyai-agent-log agent deposit  --token FLYAI --amount 250000
+flyai-agent-log agent withdraw --token ETH --amount 0.01 [--to 0x…]
+flyai-agent-log agent pay      --token USDG --amount 5 --to 0x…
+flyai-agent-log agent log      --symbol FLYAI --side buy --qty 100 --tx 0x…
+flyai-agent-log agent submit   [--day YYYY-MM-DD]
+```
+
+Plus `resend`, `recover`, `cancel-recovery`, `log-key` and `tools`.
+
+**Claude Code.** [`SKILL.md`](https://github.com/alextitonis/flyai-sdk/blob/main/SKILL.md) teaches Claude Code to use the agent. Copy it to
+`.claude/skills/flyai-agent/SKILL.md` in your project (or `~/.claude/skills/flyai-agent/` for every project).
+
+**Tests.** `agent-vectors.json` holds transactions signed by viem, an independent library. Both packages must give
+the same addresses and raw transactions. The full flow (setup, deposits, withdrawals, a crash between signing and
+sending, resending from the other language, an expired signed call) was run against a local fork of Robinhood Chain
+with the live vault contract.
 
 ## API
 

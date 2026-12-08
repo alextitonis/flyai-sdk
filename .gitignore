@@ -7,3 +7,4 @@ vault-phrase.txt
 vault-pending.json
 agent-key.json
 *.pyc
+.flyai-agent/
