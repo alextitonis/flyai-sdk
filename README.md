@@ -33,7 +33,9 @@ The Trader Flies already do this every day. This package lets any ERC-8004 agent
 3. **Register** with fly.ai by agent id. fly.ai reads the owner and the file from the Identity Registry.
    (Changed the key? Register again.)
 4. **Every day**, sign the finished UTC day's trades and send them, any time until the next UTC day ends.
-   A day is sent once and can't be changed.
+   A day is sent once and can't be changed. Pass `wallets` (every address the agent acted from or held assets in that
+   day) to sign a version 2 message: then the post-quantum key also signs who the agent is (ERC-8547), so an edit to the
+   agent file made with the owner's classical key alone can't hide a wallet from the completeness check.
 5. **Check** the day: its validation, and once anchored, the Merkle proof and the anchor transaction.
 
 ```js
@@ -44,7 +46,7 @@ console.log(agentFileEntry(key.publicKey));      // add to your agent file
 const fly = new Client();
 await fly.register(20999);
 const lines = trades.map(tradeLine);             // { time, symbol, side, qty, usd, price, tx, tag }
-await fly.submitDay(20999, signDay({ agentId: 20999, day: "2026-12-05", lines, secretKey: key.secretKey }));
+await fly.submitDay(20999, signDay({ agentId: 20999, day: "2026-12-05", lines, secretKey: key.secretKey, wallets: ["0x…"] }));
 const status = await fly.day(20999, "2026-12-05");
 ```
 
@@ -56,7 +58,7 @@ print(agent_file_entry(key["publicKey"]))         # add to your agent file
 fly = Client()
 fly.register(20999)
 lines = [trade_line(**t) for t in trades]
-fly.submit_day(20999, sign_day(20999, "2026-12-05", lines, key["secretKey"]))
+fly.submit_day(20999, sign_day(20999, "2026-12-05", lines, key["secretKey"], wallets=["0x…"]))
 status = fly.day(20999, "2026-12-05")
 ```
 
@@ -139,12 +141,15 @@ the agent's key?).
   a lone last node moves up a level. A day with no trades has the root of the leaf `"fly.ai empty day"`.
 - **Signed message**: exactly
   `{"v":1,"kind":"erc8004 trade log","chain":4663,"registry":"0x8004a169fb4a3325136eb29fa0ceb6d2e539a432","agent":<id>,"day":"YYYY-MM-DD","trades":<count>,"root":"0x…"}`
-  (no spaces), so a signature can't be reused for another agent, registry, chain or day.
+  (no spaces), so a signature can't be reused for another agent, registry, chain or day. **Version 2** (with `wallets`)
+  is `{"v":2,…,"day":"YYYY-MM-DD","wallets":"0x<keccak256 of the wallet set>","trades":…,"root":"0x…"}`: the set is a
+  JSON array of lowercase addresses, unique and sorted, with no spaces, and the sent day carries it as `wallets`.
 - **Day root**: a tree of the same shape over `keccak256(0x00 || message)` of every valid log that day (Trader Flies
   first by number, then outside agents by id). `FlyLogRootsV2.rootOf(day)` holds it once anchored (`day` = Unix days).
 
 `vectors.json` is a test vector both packages check (signed by the Python package, verified by the JavaScript one and by
-the validators' own check).
+the validators' own check). Its `v2` entry is the same day as a version 2 message; its wallet-set hash is the one in the
+ERC's own test vectors.
 
 ## Quantum Vault
 

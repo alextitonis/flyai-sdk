@@ -73,26 +73,50 @@ export function merkleRoot(lines) {
   return hex(level[0]);
 }
 
-/** The exact text that is signed: binds the agent, the registry, the chain, the day, the count and the root. */
-export const dayMessage = (agentId, day, trades, root) =>
-  JSON.stringify({ v: 1, kind: "erc8004 trade log", chain: CHAIN_ID, registry: IDENTITY_REGISTRY, agent: Number(agentId), day, trades, root });
+/** A wallet set as ERC-8547 version 2 signs it: lowercase, unique, sorted. Throws on anything that isn't an address. */
+export function walletSet(wallets) {
+  const ws = [...new Set((wallets ?? []).map((w) => String(w).toLowerCase()))].sort();
+  for (const w of ws) if (!/^0x[0-9a-f]{40}$/.test(w)) throw new Error(`not a wallet address: ${w}`);
+  if (!ws.length || ws.length > 64) throw new Error("a wallet set has 1 to 64 addresses");
+  return ws;
+}
+/** keccak256 of the set as a JSON array with no whitespace: the "wallets" field of a version 2 message. */
+export const walletSetHash = (wallets) => hex(keccak_256(utf8(JSON.stringify(walletSet(wallets)))));
+/** Is this exactly a signed wallet set (already lowercase, unique and sorted)? */
+const isWalletSet = (ws) => { try { return Array.isArray(ws) && JSON.stringify(walletSet(ws)) === JSON.stringify(ws); } catch { return false; } };
+
+/**
+ * The exact text that is signed: binds the agent, the registry, the chain, the day, the count and the root. With
+ * `wallets` it is version 2 (ERC-8547): it also signs the agent's wallet set for the day, so changing who the agent
+ * is takes this post-quantum key, not only the owner's classical one.
+ */
+export const dayMessage = (agentId, day, trades, root, wallets = null) =>
+  JSON.stringify({ v: wallets ? 2 : 1, kind: "erc8004 trade log", chain: CHAIN_ID, registry: IDENTITY_REGISTRY, agent: Number(agentId), day,
+    ...(wallets ? { wallets: walletSetHash(wallets) } : {}), trades, root });
 
 const dayText = (day) => (day instanceof Date ? day.toISOString().slice(0, 10) : String(day));
 
-/** Signs one UTC day's lines (strings from tradeLine). Returns what submitDay sends. */
-export function signDay({ agentId, day, lines, secretKey }) {
+/**
+ * Signs one UTC day's lines (strings from tradeLine). Returns what submitDay sends. Give `wallets` (every address the
+ * agent acted from or held assets in that day) to sign a version 2 message: recommended (ERC-8547).
+ */
+export function signDay({ agentId, day, lines, secretKey, wallets }) {
   const d = dayText(day);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw new Error("day is YYYY-MM-DD (UTC)");
-  for (const l of lines) if (typeof l !== "string" || l.split("|").length !== 8 || /[\r\n]/.test(l)) throw new Error(`not a trade line: ${l}`);
+  // 8 fields, or 10 with chain and token (tradeLine with chain/token, 0.4.0)
+  for (const l of lines) if (typeof l !== "string" || ![8, 10].includes(l.split("|").length) || /[\r\n]/.test(l)) throw new Error(`not a trade line: ${l}`);
   const root = merkleRoot(lines);
-  const message = dayMessage(agentId, d, lines.length, root);
-  return { day: d, trades: [...lines], root, message, signature: hex(ml_dsa65.sign(utf8(message), unhex(secretKey))) };
+  const ws = wallets ? walletSet(wallets) : null;
+  const message = dayMessage(agentId, d, lines.length, root, ws);
+  return { day: d, trades: [...lines], root, ...(ws ? { wallets: ws } : {}), message, signature: hex(ml_dsa65.sign(utf8(message), unhex(secretKey))) };
 }
 
 /** Checks a signed day offline (what validators do first; they also look up each tx on chain). */
 export function verifyDay(signed, agentId, publicKey) {
   try {
-    return signed.message === dayMessage(agentId, signed.day, signed.trades.length, signed.root)
+    const v2 = JSON.parse(signed.message).v === 2;
+    if (v2 && !isWalletSet(signed.wallets)) return false;
+    return signed.message === dayMessage(agentId, signed.day, signed.trades.length, signed.root, v2 ? signed.wallets : null)
       && merkleRoot(signed.trades) === signed.root
       && ml_dsa65.verify(unhex(signed.signature), utf8(signed.message), unhex(publicKey));
   } catch { return false; }
@@ -127,8 +151,9 @@ export const ANCHORS = {
 };
 export const RPC = "https://rpc.mainnet.chain.robinhood.com";
 
-/** The exact text a Trader Fly's key signs for a day. */
-export const flyMessage = (fly, day, trades, root) => JSON.stringify({ v: 1, kind: "fly.ai trade log", fly: Number(fly), day, trades, root });
+/** The exact text a Trader Fly's key signs for a day (version 2 with its wallet set). */
+export const flyMessage = (fly, day, trades, root, wallets = null) =>
+  JSON.stringify({ v: wallets ? 2 : 1, kind: "fly.ai trade log", fly: Number(fly), day, ...(wallets ? { wallets: walletSetHash(wallets) } : {}), trades, root });
 
 /** A signed day as fly.ai publishes it: the lines, message, signature, key, validation, proof and Bitcoin stamp. */
 export async function fetchLog({ fly, agent, day, server = SERVER }) {
@@ -162,10 +187,14 @@ export async function checkLog(log, { rpc = RPC, onChain = true } = {}) {
   let sigOk = false;
   try { sigOk = ml_dsa65.verify(unhex(log.signature), utf8(log.message), unhex(log.public_key)); } catch { /* malformed */ }
   add("signature", sigOk, sigOk ? "ML-DSA-65 signature verifies with the published key" : "the signature does not match this message and key");
-  const canonical = isFly ? flyMessage(log.fly, log.day, log.trades.length, log.root) : dayMessage(log.agent, log.day, log.trades.length, log.root);
+  // version 2 signs the wallet set: the log carries it as signed_wallets (lowercase, unique, sorted)
+  let v2 = false;
+  try { v2 = JSON.parse(log.message).v === 2; } catch { /* not JSON: fails below */ }
+  const sw = v2 && isWalletSet(log.signed_wallets) ? log.signed_wallets : null;
+  const canonical = v2 && !sw ? null : isFly ? flyMessage(log.fly, log.day, log.trades.length, log.root, sw) : dayMessage(log.agent, log.day, log.trades.length, log.root, sw);
   add("message", log.message === canonical, log.message === canonical
-    ? `signed text names ${isFly ? `fly #${log.fly}` : `agent ${log.agent}`}, ${log.day}, ${log.trades.length} trades and the root`
-    : "the signed text doesn't match this log's id, day, count or root");
+    ? `signed text names ${isFly ? `fly #${log.fly}` : `agent ${log.agent}`}, ${log.day}, ${log.trades.length} trades${sw ? `, ${sw.length} wallets` : ""} and the root`
+    : v2 && !sw ? "a version 2 message needs its signed wallet set" : "the signed text doesn't match this log's id, day, count or root");
   const computed = merkleRoot(log.trades);
   add("lines", computed === log.root, computed === log.root ? "the trade lines hash to the signed root" : `the trade lines hash to ${computed}, not the signed root`);
   const leaf = leafOf(log.leaf_format, log.message, log.signature);

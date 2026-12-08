@@ -1,6 +1,6 @@
 // npm test: the package on its own (format, signing, tampering, the shared test vector with the Python package)
 import { readFileSync } from "node:fs";
-import { agentFileEntry, attestationLeaf, checkLog, dayMessage, leafOf, generateKey, merkleRoot, rootFromProof, signDay, tamper, tradeLine, verifyDay } from "./index.js";
+import { agentFileEntry, attestationLeaf, checkLog, dayMessage, flyMessage, leafOf, generateKey, merkleRoot, rootFromProof, signDay, tamper, tradeLine, verifyDay, walletSet, walletSetHash } from "./index.js";
 
 let failed = 0;
 const check = (name, ok, detail = "") => { console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? `  (${detail})` : ""}`); if (!ok) failed++; };
@@ -46,6 +46,31 @@ check("pq-leaf-v2 leaf matches the vector", attestationLeaf(v.message, v.signatu
   const l = tradeLine({ time: 0, symbol: "NVDA", side: "buy", tx: "0x" + "1".repeat(64), chain: "eip155:4663", token: "0xABC0000000000000000000000000000000000001" }).split("|");
   check("0.4.0: a line with chain also names the token (10 fields, lowercase)", l.length === 10 && l[8] === "eip155:4663" && l[9] === "0xabc0000000000000000000000000000000000001");
   check("without chain it stays 8 fields", tradeLine({ time: 0, symbol: "NVDA", side: "buy" }).split("|").length === 8);
+}
+{
+  // 0.5.0: version 2 messages sign the agent's wallet set (ERC-8547); same vector as the Python package and the ERC
+  const w = v.v2;
+  check("v2: the wallet set is lowercased, deduplicated, sorted", JSON.stringify(walletSet(w.wallets_in)) === JSON.stringify(w.wallets));
+  check("v2: hash matches the vector (and the ERC's)", walletSetHash(w.wallets_in) === w.wallet_set_hash
+    && w.wallet_set_hash === "0x8f8424815a20dc3e774e893db7046c489d9b0b45c1ac49287461ca1f4eecbdd3");
+  check("v2: message matches the vector", dayMessage(v.agent, v.day, lines.length, v.root, w.wallets) === w.message);
+  const s2 = signDay({ agentId: v.agent, day: v.day, lines, secretKey: k.secretKey, wallets: w.wallets_in });
+  check("v2: signDay carries the set and makes the vector's message", JSON.stringify(s2.wallets) === JSON.stringify(w.wallets) && s2.message === w.message);
+  check("v2: the vector's signature verifies here", verifyDay({ day: v.day, trades: lines, root: v.root, wallets: w.wallets, message: w.message, signature: w.signature }, v.agent, v.public_key));
+  check("v2: verifies", verifyDay(s2, v.agent, k.publicKey));
+  check("v2: not with a wallet dropped", !verifyDay({ ...s2, wallets: w.wallets.slice(1) }, v.agent, k.publicKey));
+  check("v2: not without its set", !verifyDay({ ...s2, wallets: undefined }, v.agent, k.publicKey));
+  let bad = false; try { signDay({ agentId: v.agent, day: v.day, lines, secretKey: k.secretKey, wallets: ["0x12"] }); } catch { bad = true; }
+  check("v2: a non-address in the set is refused", bad);
+  check("10-field lines sign (0.4.0 tradeLine with chain/token)", verifyDay(signDay({ agentId: v.agent, day: v.day, secretKey: k.secretKey,
+    lines: [tradeLine({ time: 0, symbol: "NVDA", side: "buy", tx: "0x" + "1".repeat(64), chain: "eip155:4663", token: "0x" + "a".repeat(40) })] }), v.agent, k.publicKey));
+  const log2 = { agent: v.agent, day: v.day, public_key: k.publicKey, trades: lines, root: v.root, message: s2.message, signature: s2.signature,
+    signed_wallets: s2.wallets, validation: { status: "valid" } };
+  const ids = async (l) => (await checkLog(l, { onChain: false })).checks.filter((c) => c.ok === false).map((c) => c.id).join(",");
+  check("v2: checkLog passes a v2 log", (await ids(log2)) === "");
+  check("v2: checkLog fails the message without its set, or with another", (await ids({ ...log2, signed_wallets: undefined })) === "message"
+    && (await ids({ ...log2, signed_wallets: w.wallets.slice(1) })) === "message");
+  check("v2: a fly's message signs the hash after the day", Object.keys(JSON.parse(flyMessage(1, v.day, 1, v.root, w.wallets))).join() === "v,kind,fly,day,wallets,trades,root");
 }
 console.log(failed ? `${failed} FAILED` : "all ok");
 process.exit(failed ? 1 : 0);

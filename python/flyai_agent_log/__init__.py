@@ -25,8 +25,9 @@ from dilithium_py.ml_dsa import ML_DSA_65
 __all__ = [
     "ALG", "SERVER", "CHAIN_ID", "IDENTITY_REGISTRY", "generate_key", "agent_file_entry", "trade_line", "merkle_root",
     "day_message", "sign_day", "verify_day", "root_from_proof", "Client", "ApiError",
-    "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper", "attestation_leaf", "leaf_of"]
-__version__ = "0.4.0"
+    "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper", "attestation_leaf", "leaf_of",
+    "wallet_set", "wallet_set_hash"]
+__version__ = "0.5.0"
 
 ALG = "ML-DSA-65"
 SERVER = "https://flyai-mine.fly.dev"
@@ -129,11 +130,38 @@ def merkle_root(lines: list[str]) -> str:
     return _hex(level[0])
 
 
-def day_message(agent_id: int, day: str, trades: int, root: str) -> str:
-    """The exact text that is signed (byte-for-byte JavaScript's JSON.stringify of the same object)."""
-    return json.dumps({"v": 1, "kind": "erc8004 trade log", "chain": CHAIN_ID, "registry": IDENTITY_REGISTRY,
-                       "agent": int(agent_id), "day": day, "trades": trades, "root": root},
-                      separators=(",", ":"), ensure_ascii=False)
+def wallet_set(wallets) -> list[str]:
+    """A wallet set as ERC-8547 version 2 signs it: lowercase, unique, sorted. Raises on anything not an address."""
+    ws = sorted({str(w).lower() for w in (wallets or [])})
+    for w in ws:
+        if not re.fullmatch(r"0x[0-9a-f]{40}", w):
+            raise ValueError(f"not a wallet address: {w}")
+    if not 1 <= len(ws) <= 64:
+        raise ValueError("a wallet set has 1 to 64 addresses")
+    return ws
+
+
+def wallet_set_hash(wallets) -> str:
+    """keccak256 of the set as a JSON array with no whitespace: the "wallets" field of a version 2 message."""
+    return _hex(_k(json.dumps(wallet_set(wallets), separators=(",", ":")).encode()))
+
+
+def _is_wallet_set(ws) -> bool:
+    try:
+        return isinstance(ws, list) and wallet_set(ws) == ws
+    except Exception:
+        return False
+
+
+def day_message(agent_id: int, day: str, trades: int, root: str, wallets: list[str] | None = None) -> str:
+    """The exact text that is signed (byte-for-byte JavaScript's JSON.stringify of the same object). With wallets it
+    is version 2 (ERC-8547): it also signs the agent's wallet set for the day."""
+    m = {"v": 2 if wallets else 1, "kind": "erc8004 trade log", "chain": CHAIN_ID, "registry": IDENTITY_REGISTRY,
+         "agent": int(agent_id), "day": day}
+    if wallets:
+        m["wallets"] = wallet_set_hash(wallets)
+    m.update({"trades": trades, "root": root})
+    return json.dumps(m, separators=(",", ":"), ensure_ascii=False)
 
 
 def _day_text(day) -> str:
@@ -143,22 +171,32 @@ def _day_text(day) -> str:
     return d
 
 
-def sign_day(agent_id: int, day, lines: list[str], secret_key: str) -> dict:
-    """Signs one UTC day's lines (strings from trade_line). Returns what submit_day sends."""
+def sign_day(agent_id: int, day, lines: list[str], secret_key: str, wallets: list[str] | None = None) -> dict:
+    """Signs one UTC day's lines (strings from trade_line). Returns what submit_day sends. Give wallets (every address
+    the agent acted from or held assets in that day) to sign a version 2 message: recommended (ERC-8547)."""
     d = _day_text(day)
-    for l in lines:
-        if not isinstance(l, str) or len(l.split("|")) != 8 or re.search(r"[\r\n]", l):
+    for l in lines:   # 8 fields, or 10 with chain and token (trade_line with chain/token, 0.4.0)
+        if not isinstance(l, str) or len(l.split("|")) not in (8, 10) or re.search(r"[\r\n]", l):
             raise ValueError(f"not a trade line: {l!r}")
     root = merkle_root(lines)
-    message = day_message(agent_id, d, len(lines), root)
+    ws = wallet_set(wallets) if wallets else None
+    message = day_message(agent_id, d, len(lines), root, ws)
     sig = ML_DSA_65.sign(_unhex(secret_key), message.encode(), deterministic=True)
-    return {"day": d, "trades": list(lines), "root": root, "message": message, "signature": _hex(sig)}
+    out = {"day": d, "trades": list(lines), "root": root}
+    if ws:
+        out["wallets"] = ws
+    out.update({"message": message, "signature": _hex(sig)})
+    return out
 
 
 def verify_day(signed: dict, agent_id: int, public_key: str) -> bool:
     """Checks a signed day offline (what validators do first; they also look up each tx on chain)."""
     try:
-        return (signed["message"] == day_message(agent_id, signed["day"], len(signed["trades"]), signed["root"])
+        v2 = json.loads(signed["message"]).get("v") == 2
+        if v2 and not _is_wallet_set(signed.get("wallets")):
+            return False
+        return (signed["message"] == day_message(agent_id, signed["day"], len(signed["trades"]), signed["root"],
+                                                  signed["wallets"] if v2 else None)
                 and merkle_root(signed["trades"]) == signed["root"]
                 and ML_DSA_65.verify(_unhex(public_key), signed["message"].encode(), _unhex(signed["signature"])))
     except Exception:
@@ -193,10 +231,13 @@ ANCHORS = {
 RPC = "https://rpc.mainnet.chain.robinhood.com"
 
 
-def fly_message(fly: int, day: str, trades: int, root: str) -> str:
-    """The exact text a Trader Fly's key signs for a day."""
-    return json.dumps({"v": 1, "kind": "fly.ai trade log", "fly": int(fly), "day": day, "trades": trades, "root": root},
-                      separators=(",", ":"), ensure_ascii=False)
+def fly_message(fly: int, day: str, trades: int, root: str, wallets: list[str] | None = None) -> str:
+    """The exact text a Trader Fly's key signs for a day (version 2 with its wallet set)."""
+    m = {"v": 2 if wallets else 1, "kind": "fly.ai trade log", "fly": int(fly), "day": day}
+    if wallets:
+        m["wallets"] = wallet_set_hash(wallets)
+    m.update({"trades": trades, "root": root})
+    return json.dumps(m, separators=(",", ":"), ensure_ascii=False)
 
 
 def _get_json(url: str, body=None, timeout: float = 30):
@@ -243,10 +284,18 @@ def check_log(log: dict, rpc: str = RPC, on_chain: bool = True) -> dict:
         sig_ok = False
     add("signature", sig_ok, "ML-DSA-65 signature verifies with the published key" if sig_ok else "the signature does not match this message and key")
     n = len(log["trades"])
-    canonical = fly_message(log["fly"], log["day"], n, log["root"]) if is_fly else day_message(log["agent"], log["day"], n, log["root"])
+    try:   # version 2 signs the wallet set: the log carries it as signed_wallets (lowercase, unique, sorted)
+        v2 = json.loads(log["message"]).get("v") == 2
+    except Exception:
+        v2 = False
+    sw = log.get("signed_wallets") if v2 and _is_wallet_set(log.get("signed_wallets")) else None
+    canonical = None if v2 and not sw else (fly_message(log["fly"], log["day"], n, log["root"], sw) if is_fly
+                                            else day_message(log["agent"], log["day"], n, log["root"], sw))
     who = f"fly #{log['fly']}" if is_fly else f"agent {log['agent']}"
-    add("message", log["message"] == canonical, f"signed text names {who}, {log['day']}, {n} trades and the root"
-        if log["message"] == canonical else "the signed text doesn't match this log's id, day, count or root")
+    ws_text = f", {len(sw)} wallets" if sw else ""
+    add("message", log["message"] == canonical, f"signed text names {who}, {log['day']}, {n} trades{ws_text} and the root"
+        if log["message"] == canonical else ("a version 2 message needs its signed wallet set" if v2 and not sw
+                                             else "the signed text doesn't match this log's id, day, count or root"))
     computed = merkle_root(log["trades"])
     add("lines", computed == log["root"], "the trade lines hash to the signed root" if computed == log["root"] else f"the trade lines hash to {computed}, not the signed root")
     day_root = log.get("day_root")

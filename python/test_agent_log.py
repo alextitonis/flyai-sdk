@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from flyai_agent_log import (agent_file_entry, attestation_leaf, leaf_of, check_log, tamper, day_message, generate_key, merkle_root, root_from_proof, sign_day,  # noqa: E402
-                             trade_line, verify_day)
+                             trade_line, verify_day, fly_message, wallet_set, wallet_set_hash)
 
 V = json.loads((pathlib.Path(__file__).parent.parent / "vectors.json").read_text())
 
@@ -68,8 +68,39 @@ def test_check_log():
     assert len(trade_line(0, "NVDA", "buy").split("|")) == 8
 
 
+def test_v2_wallet_set():
+    """0.5.0: version 2 messages sign the agent's wallet set (ERC-8547); same vector as the JavaScript package."""
+    w = V["v2"]
+    k = generate_key(V["seed"])
+    lines = V["lines"]
+    assert wallet_set(w["wallets_in"]) == w["wallets"]
+    assert wallet_set_hash(w["wallets_in"]) == w["wallet_set_hash"] == "0x8f8424815a20dc3e774e893db7046c489d9b0b45c1ac49287461ca1f4eecbdd3"
+    assert day_message(V["agent"], V["day"], len(lines), V["root"], w["wallets"]) == w["message"]
+    s2 = sign_day(V["agent"], V["day"], lines, k["secretKey"], wallets=w["wallets_in"])
+    assert s2["wallets"] == w["wallets"] and s2["message"] == w["message"]
+    assert verify_day({"day": V["day"], "trades": lines, "root": V["root"], "wallets": w["wallets"], "message": w["message"],
+                       "signature": w["signature"]}, V["agent"], V["public_key"])   # made by the JavaScript package
+    assert verify_day(s2, V["agent"], k["publicKey"])
+    assert not verify_day({**s2, "wallets": w["wallets"][1:]}, V["agent"], k["publicKey"])
+    assert not verify_day({k2: v2 for k2, v2 in s2.items() if k2 != "wallets"}, V["agent"], k["publicKey"])
+    try:
+        sign_day(V["agent"], V["day"], lines, k["secretKey"], wallets=["0x12"])
+        raise AssertionError("a non-address was accepted")
+    except ValueError:
+        pass
+    ten = trade_line(0, "NVDA", "buy", tx="0x" + "1" * 64, chain="eip155:4663", token="0x" + "a" * 40)
+    assert verify_day(sign_day(V["agent"], V["day"], [ten], k["secretKey"]), V["agent"], k["publicKey"])
+    log2 = {"agent": V["agent"], "day": V["day"], "public_key": k["publicKey"], "trades": lines, "root": V["root"],
+            "message": s2["message"], "signature": s2["signature"], "signed_wallets": s2["wallets"], "validation": {"status": "valid"}}
+    fails = lambda l: ",".join(c["id"] for c in check_log(l, on_chain=False)["checks"] if c["ok"] is False)  # noqa: E731
+    assert fails(log2) == ""
+    assert fails({**log2, "signed_wallets": None}) == "message" and fails({**log2, "signed_wallets": w["wallets"][1:]}) == "message"
+    assert list(json.loads(fly_message(1, V["day"], 1, V["root"], w["wallets"]))) == ["v", "kind", "fly", "day", "wallets", "trades", "root"]
+
+
 if __name__ == "__main__":
     test_vector()
     test_sign_and_tamper()
     test_check_log()
+    test_v2_wallet_set()
     print("all ok")
