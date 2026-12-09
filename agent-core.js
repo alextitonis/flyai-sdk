@@ -41,9 +41,9 @@ const isAddr = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a));
 /** Relay's API (swaps). */
 export const RELAY = "https://api.relay.link";
 /** FreshnessRegistry on Robinhood Chain (reserve-then-sign; deployed 2026-12-09, proxy behind the 30-day timelock, Sourcify exact) */
-export const FRESHNESS_REGISTRY = "0x5a3f962b1A7162884272b6B84b308845798138A0";
-const RESERVE_SEL = "92499143";        // reserve(address,uint64,bytes32,uint64)
-const RESERVATION_SEL = "93252e3a";    // reservation(address,address,uint64)
+export const FRESHNESS_REGISTRY = "0xd9f75599CAaE8eD8F7dAd216CB989C35F64c00F8";
+const RESERVE_SEL = "090d7d19";        // reserve(address,uint64,bytes32,bytes32,uint64): target, index, key, digest, deadline
+const RESERVATION_SEL = "e460194d";    // reservation(address,address,uint64,bytes32): owner, target, index, key
 const word = (v) => (typeof v === "string" && v.startsWith("0x") && v.length === 42 ? v.slice(2).toLowerCase().padStart(64, "0") : BigInt(v).toString(16).padStart(64, "0"));
 /** An ABI-encoded string return (or a bytes32 one, as some old tokens give). */
 function abiString(r) {
@@ -660,7 +660,7 @@ export class Agent {
     if (ZERO_KEY.test(a.key)) return { index: 0, canSign: false, why: "no vault yet" };
     const journal = this.#read("pending.json", {}), kept = journal[this.#slot(a.index)];
     if (this.freshness) {
-      const st = await this.#checkSlot(a.index, kept && kept.key === a.key ? kept : null);
+      const st = await this.#checkSlot(a.index, a.key, kept && kept.key === a.key ? kept : null);
       if (st === "taken") return { index: Number(a.index), canSign: false, why: "reserved on chain for a call this device doesn't hold" };
       if (st === "ours") return { index: Number(a.index), canSign: true, why: "a signed call is waiting: it will be sent again" };
       return { index: Number(a.index), canSign: true, why: "the key is free on chain: it will be reserved before signing" };
@@ -677,17 +677,19 @@ export class Agent {
   // is about to sign there, from its wallet, and the signature leaves only once that reservation is `confirmations`
   // blocks deep. A slot taken by another digest means another device got there first: only that digest may be sent,
   // from a device that holds it. Can't read the registry: nothing is signed (fail closed).
-  async #reservation(index) {
+  // slots are per (owner, key chain, index, KEY) (0.12.1): a recovery's new key at the same index gets a fresh slot
+  async #reservation(index, key) {
     const r = await this.rpc.call("eth_call", [{ to: this.freshness.registry,
-      data: "0x" + RESERVATION_SEL + word(this.address) + word(this.vault.vault) + word(index) }, "latest"]);
+      data: "0x" + RESERVATION_SEL + word(this.address) + word(this.vault.vault) + word(index) + String(key).slice(2).toLowerCase().padStart(64, "0") }, "latest"]);
     if (typeof r !== "string" || r.length < 2 + 64 * 3) throw new Error("couldn't read the FreshnessRegistry, so nothing was signed");
     return { digest: "0x" + r.slice(2, 66), deadline: BigInt("0x" + r.slice(66, 130)), empty: /^0x0{64}$/.test("0x" + r.slice(2, 66)) };
   }
-  async #reserve(index, digest, deadline) {
+  async #reserve(index, key, digest, deadline) {
     const r = await this.send({ to: this.freshness.registry, value: 0n,
-      data: "0x" + RESERVE_SEL + word(this.vault.vault) + word(index) + String(digest).slice(2).toLowerCase().padStart(64, "0") + word(deadline) })
+      data: "0x" + RESERVE_SEL + word(this.vault.vault) + word(index) + String(key).slice(2).toLowerCase().padStart(64, "0")
+        + String(digest).slice(2).toLowerCase().padStart(64, "0") + word(deadline) })
       .catch(async (e) => {
-        const now = await this.#reservation(index).catch(() => null);
+        const now = await this.#reservation(index, key).catch(() => null);
         throw new Error(now && !now.empty && now.digest.toLowerCase() !== String(digest).toLowerCase()
           ? `key #${BigInt(index) + 1n} was just reserved by another device for another call: this one was not sent` : `couldn't reserve key #${BigInt(index) + 1n}: ${e.message}`);
       });
@@ -695,12 +697,12 @@ export class Agent {
       if (Number(BigInt(await this.rpc.call("eth_blockNumber"))) >= r.block + this.freshness.confirmations) break;
       await sleep(500);
     }
-    const now = await this.#reservation(index);
+    const now = await this.#reservation(index, key);
     if (now.digest.toLowerCase() !== String(digest).toLowerCase()) throw new Error(`key #${BigInt(index) + 1n}'s reservation didn't hold: nothing was sent`);
   }
   /** Where key #index stands in the FreshnessRegistry, against what this device holds. */
-  async #checkSlot(index, kept) {
-    const slot = await this.#reservation(index);
+  async #checkSlot(index, key, kept) {
+    const slot = await this.#reservation(index, key);
     if (slot.empty) return "free";
     if (kept && String(kept.digest).toLowerCase() === slot.digest.toLowerCase()) return "ours";
     return "taken";
@@ -717,7 +719,7 @@ export class Agent {
     const journal = this.#read("pending.json", {});
     const slot = this.#slot(a.index);
     let kept = journal[slot]?.key === a.key ? journal[slot] : null;
-    const onChain = this.freshness ? await this.#checkSlot(a.index, kept) : null;    // throws: fail closed
+    const onChain = this.freshness ? await this.#checkSlot(a.index, a.key, kept) : null;    // throws: fail closed
     if (onChain === "taken") throw new Error(`key #${a.index + 1n} is reserved on chain for a call this device doesn't hold (another device signed it). `
       + "Send it from that device, or start a recovery (startRecovery). Nothing was signed.");
     // a reserved call that expired can't be swapped for a new one (the slot names it): send it as it is. A Quantum
@@ -736,7 +738,7 @@ export class Agent {
       journal[slot] = kept;
       this.#write("pending.json", journal);                       // on disk before any node sees the signature
     }
-    if (this.freshness && onChain !== "ours") await this.#reserve(a.index, kept.digest, kept.deadline);   // mined first
+    if (this.freshness && onChain !== "ours") await this.#reserve(a.index, a.key, kept.digest, kept.deadline);   // mined first
     journal[slot] = { ...kept, sent: true };
     this.#write("pending.json", journal);
     await this.#saveBackup(true);                                  // and backed up before it leaves this device

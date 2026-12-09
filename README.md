@@ -312,8 +312,10 @@ first one's record, turn on `freshness`. Before signing with key #i, the agent r
 the FreshnessRegistry, from its own wallet, and the signature leaves only once that reservation is `confirmations`
 blocks deep. Each slot is write-once: if two devices race, the chain picks one and the other signs nothing. A device
 that finds the slot taken can only send the call named there (if it holds it). If the registry can't be read, nothing
-is signed. Every action becomes two transactions (the reservation, then the call). The registry on Robinhood Chain is
-`0x5a3f962b1A7162884272b6B84b308845798138A0` (upgrades only through the same 30-day timelock as the vault).
+is signed. Every action becomes two transactions (the reservation, then the call). A slot is per key, so a recovery's
+new key at the same index starts with a free slot (0.12.1; 0.12.0's registry kept one slot per index, and a reservation
+for the old key would have outlived the recovery). The registry on Robinhood Chain is
+`0xd9f75599CAaE8eD8F7dAd216CB989C35F64c00F8` (upgrades only through the same 30-day timelock as the vault).
 
 ```js
 new Agent({ ..., freshness: true })     // or { confirmations: 2 }; Python: freshness=True
@@ -394,5 +396,13 @@ with the live vault contract.
 
 Errors are JSON `{ "error": "…" }`: 400 malformed or a bad signature, 402 the owner's balance is short (the bond, or
 the fee after the free month), 403 the agent is banned, 409 that day was already sent, 429 slow down.
+
+## Reviews
+
+- **Pavlo Tvardovskyi ([@pipavlo82](https://github.com/pipavlo82)), Independent Security Review** of the ERC-8553
+  one-time keys and this package's signer: an independent reproduction of the test vectors, a model of the key-chain
+  and signing-record lifecycle, and a review of restoring records on another device, which led to the fail-closed rule
+  in 0.11.0 (a restored record can resend a signed call, never sign a new one) and to the optional reserve-then-sign
+  mode in 0.12.0. Reviews are scoped to what they ran; they are not an audit of deployed contracts.
 
 MIT license.
