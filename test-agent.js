@@ -54,5 +54,31 @@ check("account: execute digest", executeDigest({ account: A.account, index: 0, k
 check("account: execute and cancel calldata", executeTx(A.account, { calls: ac, deadline: BigInt(A.deadline), sig: A.sig, nextKey: A.key1 }).data === A.executeData
   && accountCancelTx(A.account, { deadline: BigInt(A.deadline), sig: A.sig, nextKey: A.key1 }).data === A.cancelData);
 
+{
+  // 0.11.0 fail closed: a restored record lets a device send a signed call it brings again, never sign a new one
+  const { Agent: CoreAgent, memoryStore } = await import("./agent-core.js");
+  const { newPhrase } = await import("./vault.js");
+  const phrase = newPhrase(), pk = V.cases[0].privateKey, VAULTX = "0x00000000000000000000000000000000000000f7";
+  const K3 = "0x" + "33".repeat(32);
+  const dev = () => { const a = new CoreAgent({ privateKey: pk, phrase, store: memoryStore() });
+    a.vault = { vault: VAULTX, chainId: 4663, account: async () => ({ key: K3, index: 3n }) }; return a; };
+  const A = dev(), B = dev(), id = `${VAULTX.toLowerCase()}:${A.address.toLowerCase()}`;
+  A.store.write("pending.json", JSON.stringify({ [`${id}:2`]: { key: "0x" + "22".repeat(32), kind: "withdraw", digest: "0x" + "aa".repeat(32), sent: true, done: true } }));
+  A.store.write("record.json", JSON.stringify({ [id]: { fresh: 3 } }));
+  check("fail closed: the device that moved the key on may sign with the next one", (await A.recordState()).canSign === true);
+  B.importRecord(A.exportRecord());
+  const sB = await B.recordState();
+  check("fail closed: a restored record doesn't let another device sign a new call", sB.canSign === false, sB.why);
+  check("fail closed: an exported record carries no fresh index", JSON.stringify(openRecord(A.exportRecord(), phrase).fresh) === "{}");
+  const old = sealRecord({ v: 2, owner: A.address.toLowerCase(), fresh: { [id]: 3 }, entries: {}, at: "2026-12-08T00:00:00Z" }, phrase);
+  const C = dev(); C.importRecord(old);
+  check("fail closed: an older SDK's fresh index is ignored", (await C.recordState()).canSign === false);
+  const a3 = JSON.parse(A.store.read("pending.json")); a3[`${id}:3`] = { key: K3, kind: "withdraw", digest: "0x" + "bb".repeat(32), sent: true };
+  A.store.write("pending.json", JSON.stringify(a3));
+  const D = dev(); D.importRecord(A.exportRecord());
+  const sD = await D.recordState();
+  check("fail closed: a signed call in the record can still be sent again from the other device", sD.canSign === true && /waiting/.test(sD.why), sD.why);
+}
+
 console.log(failed ? `${failed} FAILED` : "all agent checks passed");
 process.exit(failed ? 1 : 0);

@@ -559,6 +559,7 @@ function RecordMissing({ agent, state, ask, refresh, backup }) {
     <div className="card" style={{ borderColor: "var(--warn)" }}>
       <h2>This browser doesn't know key #{state.keyIndex + 1} yet</h2>
       <p className="dim">Another device with your 24 words may already have signed something with it that never reached the chain. Signing something else with the same key could let someone forge a third, so this browser won't sign until it knows.</p>
+      <p className="dim">Restoring a record brings back a transaction another device signed, so it can be sent again from here. It can't by itself let this browser sign something new: a backup can't prove it's the latest one.</p>
       <div className="row">
         {backup && <button className="primary" onClick={() => load(() => agent.restoreRecord())}>Restore from the fly.ai backup</button>}
       </div>

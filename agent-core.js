@@ -159,8 +159,9 @@ export function openRecord(blob, phrase) {
 export class NoRecordError extends Error {
   constructor(index) {
     super(`this device has no record of one-time key #${index + 1}: another device with the same 24 words may already have `
-      + "signed with it. Restore the signing record (restoreRecord or importRecord), or start a recovery. Only if you are sure "
-      + "no other device signed anything that wasn't mined, call trustCurrentKey().");
+      + "signed with it. A restored record (restoreRecord / importRecord) lets this device send a signed call it holds again, but "
+      + "never sign a new one: a backup can't prove it is the latest. Send the waiting call, or start a recovery. Only if you are "
+      + "sure no other device signed anything that wasn't mined, call trustCurrentKey().");
     this.code = "no-record"; this.index = index;
   }
 }
@@ -560,6 +561,10 @@ export class Agent {
   // The chain can't show whether a key has signed something that was never mined. So this device signs at index i only
   // if it holds the signed call for i (then it sends that same call again), or it knows i is unused: it set the vault
   // up, its own signature at i-1 was mined, or the user said so (trustCurrentKey).
+  // FAIL CLOSED (0.11.0, from an independent review): "i is unused" is only ever this device's own knowledge. A record
+  // restored from a backup proves nothing about freshness: the seal stops tampering, not a backup handing back an OLDER
+  // record (one from before i signed a call that was never mined). So a restored record can make this device send a
+  // signed call again, never sign a new one: its "fresh" index is not imported and its entries don't count as ours.
   #fresh() { return this.#read("record.json", {})[this.#recordId()]?.fresh ?? null; }
   #setFresh(index) {
     const r = this.#read("record.json", {});
@@ -569,7 +574,7 @@ export class Agent {
   #knowsUnused(index, journal) {
     if (this.#fresh() === Number(index)) return true;
     const prev = journal[this.#slot(BigInt(index) - 1n)];                 // our own call at i-1 moved the key to i
-    return !!(prev && (prev.done || prev.sent) && BigInt(index) > 0n);
+    return !!(prev && !prev.imported && (prev.done || prev.sent) && BigInt(index) > 0n);   // not one a backup told us of
   }
   /** What this device holds for this vault, sealed with the 24 words (a string you can keep anywhere). */
   exportRecord() {
@@ -585,27 +590,25 @@ export class Agent {
         .slice(0, 2).forEach(([k, v]) => { entries[k] = v; });
       if (freshAll[id]?.fresh !== undefined) fresh[id] = freshAll[id].fresh;
     }
-    return sealRecord({ v: 2, owner, fresh, entries, at: new Date().toISOString() }, this.#needPhrase());
+    // "fresh" stays in the format for older readers but is no longer filled: another device must not take it as proof
+    void fresh;
+    return sealRecord({ v: 2, owner, fresh: {}, entries, at: new Date().toISOString() }, this.#needPhrase());
   }
-  /** Bring a sealed record onto this device (from exportRecord or a backup). Keeps whatever is newest. */
+  /**
+   * Bring a sealed record onto this device (from exportRecord or a backup). Its signed calls can be sent again from
+   * here; it never lets this device sign a NEW call (fail closed: a backup can't prove it is the latest record).
+   */
   importRecord(blob) {
     const r = openRecord(blob, this.#needPhrase());
     if (r.owner !== this.address.toLowerCase()) throw new Error("that record is for another wallet");
-    const freshIn = r.v === 1 ? { [`${r.vault}:${r.owner}`]: r.fresh } : (r.fresh ?? {});
     const journal = this.#read("pending.json", {});
     for (const [k, v] of Object.entries(r.entries ?? {})) {
       const mine = journal[k];
-      if (!mine || (!mine.done && v.done) || (!mine.sent && v.sent)) journal[k] = v;
-      else if (mine.digest && v.digest && mine.digest !== v.digest) throw new Error(`two different calls were signed with key #${Number(k.split(":").pop()) + 1}: don't sign again, start a recovery`);
+      if (mine && mine.digest && v.digest && mine.digest !== v.digest) throw new Error(`two different calls were signed with key #${Number(k.split(":").pop()) + 1}: don't sign again, start a recovery`);
+      if (!mine || (!mine.done && v.done) || (!mine.sent && v.sent)) journal[k] = { ...v, imported: mine ? !!mine.imported : true };
     }
     this.#write("pending.json", journal);
-    const all = this.#read("record.json", {});
-    for (const [id, f] of Object.entries(freshIn)) {
-      if (f === null || f === undefined || (all[id]?.fresh !== undefined && all[id].fresh >= f)) continue;
-      all[id] = { ...(all[id] ?? {}), fresh: Number(f), at: new Date().toISOString() };
-    }
-    this.#write("record.json", all);
-    return { entries: Object.keys(r.entries ?? {}).length, fresh: freshIn[this.#recordId()] ?? null, at: r.at };
+    return { entries: Object.keys(r.entries ?? {}).length, fresh: null, at: r.at };
   }
   /** Load the record from `backup` and bring it onto this device. */
   async restoreRecord() {
@@ -614,7 +617,11 @@ export class Agent {
     if (!blob) return { nothing: true };
     return this.importRecord(blob);
   }
-  /** The user's word that no other device signed with the current key and didn't send it. Unblocks signing. */
+  /**
+   * The user's word that no other device signed with the current key and didn't send it. Unblocks signing. Only for
+   * someone who is sure (one device, or every other device's record checked by hand): if another device signed
+   * something with this key that never reached the chain, signing again here can let someone forge a third.
+   */
   async trustCurrentKey() {
     await this.ready();
     const a = await this.vault.account(this.address);

@@ -290,8 +290,14 @@ share the journal format, so one can finish what the other started.
 **Several devices.** The chain can't show whether the vault's current one-time key already signed something on another
 device that was never mined (ERC-8553, "Lost signer state"). So a device signs with a key only if it holds that key's
 signed call (then it sends that same call again), or it knows the key is unused: it set the vault up, or its own last
-signature was mined. A vault restored somewhere else refuses to sign (`NoRecordError`) until it gets the record back.
-The record is sealed with the 24 words (AES-256-GCM) and can be kept anywhere:
+signature was mined. A vault restored somewhere else refuses to sign (`NoRecordError`).
+
+The record is sealed with the 24 words (AES-256-GCM) and can be kept anywhere. Restoring it brings back a signed call
+that another device hasn't seen mined, so this device sends that same call again. **It never lets this device sign a new
+call** (0.11.0, fail closed): the seal shows nobody changed the record, not that it is the latest one, and a backup that
+hands back an older record could otherwise make two devices sign different calls with one key. To sign new calls on
+another device: let the old device finish (its next signature moves the key on, and the record shows that call), start
+a recovery, or, only if you are sure, `trustCurrentKey()`.
 
 | | JavaScript | Python |
 |---|---|---|

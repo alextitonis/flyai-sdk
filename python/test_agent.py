@@ -69,5 +69,33 @@ check("account: execute digest", execute_digest(AV["account"], 0, AV["key0"], ac
 check("account: execute and cancel calldata", execute_tx(AV["account"], ac, int(AV["deadline"]), AV["sig"], AV["key1"])["data"] == AV["executeData"]
       and account_cancel_tx(AV["account"], int(AV["deadline"]), AV["sig"], AV["key1"])["data"] == AV["cancelData"])
 
+# 0.11.0 fail closed: a restored record lets a device send a signed call it brings again, never sign a new one
+import tempfile
+from flyai_agent_log.agent import Agent as _Agent
+from flyai_agent_log.agent import open_record as _open, seal_record as _seal
+from flyai_agent_log.vault import new_phrase as _new_phrase
+_phrase, _pk, _VX, _K3 = _new_phrase(), "0x" + "59" * 32, "0x00000000000000000000000000000000000000f7", "0x" + "33" * 32
+class _FakeVault:
+    vault, chain_id = _VX, 4663
+    def account(self, owner): return {"key": _K3, "index": 3}
+def _dev():
+    a = _Agent(private_key=_pk, phrase=_phrase, state_dir=tempfile.mkdtemp())
+    a.vault = _FakeVault()
+    return a
+A, B = _dev(), _dev()
+rid = f"{_VX.lower()}:{A.address.lower()}"
+A._write("pending.json", {f"{rid}:2": {"key": "0x" + "22" * 32, "kind": "withdraw", "digest": "0x" + "aa" * 32, "sent": True, "done": True}})
+A._write("record.json", {rid: {"fresh": 3}})
+check("fail closed: the device that moved the key on may sign with the next one", A.record_state()["can_sign"] is True)
+B.import_record(A.export_record())
+check("fail closed: a restored record doesn't let another device sign a new call", B.record_state()["can_sign"] is False)
+check("fail closed: an exported record carries no fresh index", _open(A.export_record(), _phrase)["fresh"] == {})
+C = _dev()
+C.import_record(_seal({"v": 2, "owner": A.address.lower(), "fresh": {rid: 3}, "entries": {}, "at": "2026-12-08T00:00:00Z"}, _phrase))
+check("fail closed: an older SDK's fresh index is ignored", C.record_state()["can_sign"] is False)
+j = A._read("pending.json", {}); j[f"{rid}:3"] = {"key": _K3, "kind": "withdraw", "digest": "0x" + "bb" * 32, "sent": True}; A._write("pending.json", j)
+D = _dev(); D.import_record(A.export_record())
+check("fail closed: a signed call in the record can still be sent again from the other device", D.record_state()["can_sign"] is True)
+
 print(f"{failed} FAILED" if failed else "all agent checks passed")
 sys.exit(1 if failed else 0)

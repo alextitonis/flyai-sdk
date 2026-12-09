@@ -114,8 +114,10 @@ class NoRecordError(RuntimeError):
 
     def __init__(self, index: int):
         super().__init__(f"this device has no record of one-time key #{index + 1}: another device with the same 24 words may already "
-                         "have signed with it. Restore the signing record (restore_record or import_record), or start a recovery. Only "
-                         "if you are sure no other device signed anything that wasn't mined, call trust_current_key().")
+                         "have signed with it. A restored record (restore_record / import_record) lets this device send a signed "
+                         "call it holds again, but never sign a new one: a backup can't prove it is the latest. Send the waiting "
+                         "call, or start a recovery. Only if you are sure no other device signed anything that wasn't mined, call "
+                         "trust_current_key().")
         self.code, self.index = "no-record", index
 
 
@@ -680,8 +682,9 @@ class Agent:
     def _knows_unused(self, index: int, journal: dict) -> bool:
         if self._fresh() == int(index):
             return True
+        # fail closed (0.11.0): "i is unused" is only this device's own knowledge; an entry a backup brought in doesn't count
         prev = journal.get(self._slot(int(index) - 1))
-        return bool(prev and (prev.get("done") or prev.get("sent")) and int(index) > 0)
+        return bool(prev and not prev.get("imported") and (prev.get("done") or prev.get("sent")) and int(index) > 0)
 
     def export_record(self) -> str:
         """What this device holds for this owner wallet (the vault's key chain and the account's), sealed with the 24 words."""
@@ -695,30 +698,27 @@ class Agent:
             entries.update(dict(mine[:2]))
             if (fresh_all.get(rid) or {}).get("fresh") is not None:
                 fresh[rid] = fresh_all[rid]["fresh"]
-        return seal_record({"v": 2, "owner": owner, "fresh": fresh, "entries": entries, "at": datetime.now(timezone.utc).isoformat()},
+        # "fresh" stays in the format for older readers but is no longer filled: another device must not take it as proof
+        del fresh
+        return seal_record({"v": 2, "owner": owner, "fresh": {}, "entries": entries, "at": datetime.now(timezone.utc).isoformat()},
                            self._need_phrase())
 
     def import_record(self, blob: str) -> dict:
-        """Bring a sealed record onto this device (from export_record or a backup). Keeps whatever is newest."""
+        """Bring a sealed record onto this device (from export_record or a backup). Its signed calls can be sent again
+        from here; it never lets this device sign a NEW call (fail closed: a backup can't prove it is the latest record,
+        only that nobody changed it)."""
         r = open_record(blob, self._need_phrase())
         if r.get("owner") != self.address.lower():
             raise ValueError("that record is for another wallet")
-        fresh_in = {f"{r['vault']}:{r['owner']}": r.get("fresh")} if r.get("v") == 1 else (r.get("fresh") or {})
         journal = self._read("pending.json", {})
         for k, v in (r.get("entries") or {}).items():
             mine = journal.get(k)
-            if not mine or (not mine.get("done") and v.get("done")) or (not mine.get("sent") and v.get("sent")):
-                journal[k] = v
-            elif mine.get("digest") and v.get("digest") and mine["digest"] != v["digest"]:
+            if mine and mine.get("digest") and v.get("digest") and mine["digest"] != v["digest"]:
                 raise RuntimeError(f"two different calls were signed with key #{int(k.split(':')[-1]) + 1}: don't sign again, start a recovery")
+            if not mine or (not mine.get("done") and v.get("done")) or (not mine.get("sent") and v.get("sent")):
+                journal[k] = {**v, "imported": bool(mine.get("imported")) if mine else True}
         self._write("pending.json", journal)
-        all_f = self._read("record.json", {})
-        for rid, f in fresh_in.items():
-            if f is None or ((all_f.get(rid) or {}).get("fresh") is not None and all_f[rid]["fresh"] >= f):
-                continue
-            all_f[rid] = {**(all_f.get(rid) or {}), "fresh": int(f), "at": datetime.now(timezone.utc).isoformat()}
-        self._write("record.json", all_f)
-        return {"entries": len(r.get("entries") or {}), "fresh": fresh_in.get(self._record_id()), "at": r.get("at")}
+        return {"entries": len(r.get("entries") or {}), "fresh": None, "at": r.get("at")}
 
     def restore_record(self) -> dict:
         """Load the record from `backup` and bring it onto this device."""
@@ -728,7 +728,9 @@ class Agent:
         return {"nothing": True} if not blob else self.import_record(blob)
 
     def trust_current_key(self) -> dict:
-        """The user's word that no other device signed with the current key and didn't send it. Unblocks signing."""
+        """The user's word that no other device signed with the current key and didn't send it. Unblocks signing. Only for
+        someone who is sure: if another device signed something with this key that never reached the chain, signing
+        again here can let someone forge a third."""
         a = self.vault.account(self.address)
         self._set_fresh(a["index"])
         self._save_backup(False)

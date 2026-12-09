@@ -75,9 +75,10 @@ its own model, `agentTools(agent)` returns ready tool definitions, each with a `
   command). Don't try a different withdrawal, and never edit or delete `pending.json`. If the agent reports that a sent
   call expired, stop and tell the user: the safe way out is `recover`, which takes 30 days.
 - **A restored vault may not know its key.** If the agent says it has no record of the current one-time key
-  (`NoRecordError`, or `record` shows `canSign: false`), run `record --restore` (if a backup is set) or ask the user for
-  the record from the other device. Never run `record --trust` on your own: only the user can say that no other device
-  signed something that wasn't sent. Otherwise the safe path is `recover`.
+  (`NoRecordError`, or `record` shows `canSign: false`), run `record --restore` (if a backup is set): if another device
+  signed a call that isn't mined yet, `resendPending` then sends that same call. A restored record never lets this device
+  sign a NEW call (a backup can't prove it's the latest). Never run `record --trust` on your own: only the user can say
+  that no other device signed something that wasn't sent. Otherwise the safe path is `recover`.
 - **Keep secrets out of the conversation.** Don't print `FLYAI_AGENT_KEY`, `FLYAI_VAULT_PHRASE`, `FLYAI_LOG_SEED` or
   the phrase file. Refer to them by name.
 - **Check before and after.** Run `status` before a money move (balances, a pending call) and after it (the key index
