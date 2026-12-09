@@ -5,17 +5,22 @@ export declare const IDENTITY_REGISTRY: string;
 
 export interface Key { seed: string; publicKey: string; secretKey: string }
 export interface Trade { time: string | number | Date; symbol: string; side: string; qty?: string | number; usd?: string | number; price?: string | number; tx?: string; tag?: string; chain?: string; token?: string }
-export interface SignedDay { day: string; trades: string[]; root: string; message: string; signature: string; /** version 2: the signed wallet set */ wallets?: string[] }
+export interface SignedDay { day: string; trades: string[]; root: string; message: string; signature: string; /** version 2: the signed wallet set */ wallets?: string[];
+  /** version 3: resolutions of earlier days' unsigned wallets */ resolutions?: { day: string; wallet: string; as: "adopt" | "disown" }[] }
 export interface ProofStep { hash: string; left: boolean }
 
 export declare function generateKey(seed?: string): Key;
 export declare function agentFileEntry(publicKey: string, opts?: { wallets?: string[] }): { postQuantum: { alg: "ML-DSA-65"; publicKey: string; wallets?: string[] } };
 export declare function tradeLine(t: Trade): string;
 export declare function merkleRoot(lines: string[]): string;
-export declare function dayMessage(agentId: number, day: string, trades: number, root: string, wallets?: string[] | null): string;
+export interface Resolution { day: string; wallet: string; as: "adopt" | "disown" }
+export declare function dayMessage(agentId: number, day: string, trades: number, root: string, wallets?: string[] | null, resolutions?: Resolution[] | null): string;
+/** Resolutions as version 3 signs them: lowercase, sorted by day then wallet, unique, each before `before`. */
+export declare function resolutionList(resolutions: Resolution[], before?: string): Resolution[];
+export declare function resolutionsHash(resolutions: Resolution[]): string;
 export declare function walletSet(wallets: string[]): string[];
 export declare function walletSetHash(wallets: string[]): string;
-export declare function signDay(a: { agentId: number; day: string | Date; lines: string[]; secretKey: string; wallets?: string[] }): SignedDay;
+export declare function signDay(a: { agentId: number; day: string | Date; lines: string[]; secretKey: string; wallets?: string[]; resolutions?: { day: string; wallet: string; as: "adopt" | "disown" }[] }): SignedDay;
 export declare function verifyDay(signed: SignedDay, agentId: number, publicKey: string): boolean;
 export declare function rootFromProof(leaf: string, proof: ProofStep[]): string;
 /** ERC-8547 leaf formats: "pq-leaf-v1" = leaf(utf8(message)); "pq-leaf-v2" = keccak256(0x03 || keccak256(message) || keccak256(signature)). */

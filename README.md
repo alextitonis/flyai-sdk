@@ -38,6 +38,11 @@ The Trader Flies already do this every day. This package lets any ERC-8004 agent
    A day is sent once and can't be changed. Pass `wallets` (every address the agent acted from or held assets in that
    day) to sign a version 2 message: then the post-quantum key also signs who the agent is (ERC-8547), so an edit to the
    agent file made with the owner's classical key alone can't hide a wallet from the completeness check.
+   If an earlier day's report lists a wallet as disputed (it acted for the agent but that day's signed set didn't name
+   it), settle it from a later day: pass `resolutions: [{ day, wallet, as: "adopt" | "disown" }]` with that day's
+   `wallets` to sign a version 3 message. `adopt` says the wallet was the agent's (its unlogged actions count as
+   missing), `disown` says it never was (they're dropped). The first later day to name a (day, wallet) decides it; the
+   earlier day's signed record never changes. Python: `sign_day(..., wallets=[...], resolutions=[...])`.
 5. **Check** the day: its validation, and once anchored, the Merkle proof and the anchor transaction.
 
 ```js
@@ -151,7 +156,7 @@ the agent's key?).
 
 `vectors.json` is a test vector both packages check (signed by the Python package, verified by the JavaScript one and by
 the validators' own check). Its `v2` entry is the same day as a version 2 message; its wallet-set hash is the one in the
-ERC's own test vectors.
+ERC's own test vectors. Its `v3` entry adds two resolutions (version 3).
 
 ## Quantum Vault
 

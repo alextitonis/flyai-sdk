@@ -82,6 +82,27 @@ export function walletSet(wallets) {
 }
 /** keccak256 of the set as a JSON array with no whitespace: the "wallets" field of a version 2 message. */
 export const walletSetHash = (wallets) => hex(keccak_256(utf8(JSON.stringify(walletSet(wallets)))));
+/**
+ * Resolutions as version 3 signs them (ERC-8547, 2026-12-09): a later day settling earlier days' unsigned wallets.
+ * `as` is "adopt" (the wallet was the agent's that day: its unlogged actions count as missing) or "disown" (it never was).
+ * Lowercase wallets, sorted by day then wallet, one per (day, wallet), each day before `before`. Throws otherwise.
+ */
+export function resolutionList(resolutions, before) {
+  const rs = (resolutions ?? []).map((r) => ({ day: String(r.day), wallet: String(r.wallet).toLowerCase(), as: r.as }))
+    .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.wallet < b.wallet ? -1 : a.wallet > b.wallet ? 1 : 0));
+  if (!rs.length || rs.length > 64) throw new Error("1 to 64 resolutions");
+  for (const r of rs) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(r.day) || (before && r.day >= before)) throw new Error(`a resolution names an earlier day: ${r.day}`);
+    if (!/^0x[0-9a-f]{40}$/.test(r.wallet)) throw new Error(`not a wallet address: ${r.wallet}`);
+    if (r.as !== "adopt" && r.as !== "disown") throw new Error(`a resolution is adopt or disown, not ${r.as}`);
+  }
+  if (new Set(rs.map((r) => `${r.day}:${r.wallet}`)).size !== rs.length) throw new Error("one resolution per (day, wallet)");
+  return rs;
+}
+/** keccak256 of the resolutions as a JSON array ({day, wallet, as}, no whitespace): the "resolves" field of version 3. */
+export const resolutionsHash = (resolutions) => hex(keccak_256(utf8(JSON.stringify(resolutionList(resolutions)))));
+const sameResolutions = (rs, day) => { try { return Array.isArray(rs) && JSON.stringify(resolutionList(rs, day).map((r) => [r.day, r.wallet, r.as])) === JSON.stringify(rs.map((r) => [r.day, r.wallet, r.as])); } catch { return false; } };
+
 /** Is this exactly a signed wallet set (already lowercase, unique and sorted)? */
 const isWalletSet = (ws) => { try { return Array.isArray(ws) && JSON.stringify(walletSet(ws)) === JSON.stringify(ws); } catch { return false; } };
 
@@ -90,33 +111,38 @@ const isWalletSet = (ws) => { try { return Array.isArray(ws) && JSON.stringify(w
  * `wallets` it is version 2 (ERC-8547): it also signs the agent's wallet set for the day, so changing who the agent
  * is takes this post-quantum key, not only the owner's classical one.
  */
-export const dayMessage = (agentId, day, trades, root, wallets = null) =>
-  JSON.stringify({ v: wallets ? 2 : 1, kind: "erc8004 trade log", chain: CHAIN_ID, registry: IDENTITY_REGISTRY, agent: Number(agentId), day,
-    ...(wallets ? { wallets: walletSetHash(wallets) } : {}), trades, root });
+export const dayMessage = (agentId, day, trades, root, wallets = null, resolutions = null) =>
+  JSON.stringify({ v: wallets ? (resolutions?.length ? 3 : 2) : 1, kind: "erc8004 trade log", chain: CHAIN_ID, registry: IDENTITY_REGISTRY, agent: Number(agentId), day,
+    ...(wallets ? { wallets: walletSetHash(wallets), ...(resolutions?.length ? { resolves: resolutionsHash(resolutions) } : {}) } : {}), trades, root });
 
 const dayText = (day) => (day instanceof Date ? day.toISOString().slice(0, 10) : String(day));
 
 /**
  * Signs one UTC day's lines (strings from tradeLine). Returns what submitDay sends. Give `wallets` (every address the
- * agent acted from or held assets in that day) to sign a version 2 message: recommended (ERC-8547).
+ * agent acted from or held assets in that day) to sign a version 2 message: recommended (ERC-8547). Add `resolutions`
+ * ([{ day, wallet, as: "adopt" | "disown" }]) to settle earlier days' unsigned wallets: a version 3 message.
  */
-export function signDay({ agentId, day, lines, secretKey, wallets }) {
+export function signDay({ agentId, day, lines, secretKey, wallets, resolutions }) {
   const d = dayText(day);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw new Error("day is YYYY-MM-DD (UTC)");
   // 8 fields, or 10 with chain and token (tradeLine with chain/token, 0.4.0)
   for (const l of lines) if (typeof l !== "string" || ![8, 10].includes(l.split("|").length) || /[\r\n]/.test(l)) throw new Error(`not a trade line: ${l}`);
   const root = merkleRoot(lines);
   const ws = wallets ? walletSet(wallets) : null;
-  const message = dayMessage(agentId, d, lines.length, root, ws);
-  return { day: d, trades: [...lines], root, ...(ws ? { wallets: ws } : {}), message, signature: hex(ml_dsa65.sign(utf8(message), unhex(secretKey))) };
+  if (resolutions?.length && !ws) throw new Error("resolutions need the day's wallet set (version 3 builds on version 2)");
+  const rs = resolutions?.length ? resolutionList(resolutions, d) : null;
+  const message = dayMessage(agentId, d, lines.length, root, ws, rs);
+  return { day: d, trades: [...lines], root, ...(ws ? { wallets: ws } : {}), ...(rs ? { resolutions: rs } : {}), message,
+    signature: hex(ml_dsa65.sign(utf8(message), unhex(secretKey))) };
 }
 
 /** Checks a signed day offline (what validators do first; they also look up each tx on chain). */
 export function verifyDay(signed, agentId, publicKey) {
   try {
-    const v2 = JSON.parse(signed.message).v === 2;
+    const mv = JSON.parse(signed.message).v, v2 = mv === 2 || mv === 3, v3 = mv === 3;
     if (v2 && !isWalletSet(signed.wallets)) return false;
-    return signed.message === dayMessage(agentId, signed.day, signed.trades.length, signed.root, v2 ? signed.wallets : null)
+    if (v3 && !sameResolutions(signed.resolutions, signed.day)) return false;
+    return signed.message === dayMessage(agentId, signed.day, signed.trades.length, signed.root, v2 ? signed.wallets : null, v3 ? signed.resolutions : null)
       && merkleRoot(signed.trades) === signed.root
       && ml_dsa65.verify(unhex(signed.signature), utf8(signed.message), unhex(publicKey));
   } catch { return false; }
@@ -188,10 +214,15 @@ export async function checkLog(log, { rpc = RPC, onChain = true } = {}) {
   try { sigOk = ml_dsa65.verify(unhex(log.signature), utf8(log.message), unhex(log.public_key)); } catch { /* malformed */ }
   add("signature", sigOk, sigOk ? "ML-DSA-65 signature verifies with the published key" : "the signature does not match this message and key");
   // version 2 signs the wallet set: the log carries it as signed_wallets (lowercase, unique, sorted)
-  let v2 = false;
-  try { v2 = JSON.parse(log.message).v === 2; } catch { /* not JSON: fails below */ }
+  let mv = 1;
+  try { mv = JSON.parse(log.message).v; } catch { /* not JSON: fails below */ }
+  const v2 = mv === 2 || mv === 3, v3 = mv === 3;
   const sw = v2 && isWalletSet(log.signed_wallets) ? log.signed_wallets : null;
-  const canonical = v2 && !sw ? null : isFly ? flyMessage(log.fly, log.day, log.trades.length, log.root, sw) : dayMessage(log.agent, log.day, log.trades.length, log.root, sw);
+  // version 3 also signs resolutions of earlier days' unsigned wallets (the log carries them in signing order)
+  let rs = null;
+  try { rs = v3 ? resolutionList(log.resolutions, log.day) : null; } catch { rs = null; }
+  const canonical = (v2 && !sw) || (v3 && !rs) ? null
+    : isFly ? flyMessage(log.fly, log.day, log.trades.length, log.root, sw) : dayMessage(log.agent, log.day, log.trades.length, log.root, sw, rs);
   add("message", log.message === canonical, log.message === canonical
     ? `signed text names ${isFly ? `fly #${log.fly}` : `agent ${log.agent}`}, ${log.day}, ${log.trades.length} trades${sw ? `, ${sw.length} wallets` : ""} and the root`
     : v2 && !sw ? "a version 2 message needs its signed wallet set" : "the signed text doesn't match this log's id, day, count or root");

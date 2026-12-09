@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from flyai_agent_log import (agent_file_entry, attestation_leaf, leaf_of, check_log, tamper, day_message, generate_key, merkle_root, root_from_proof, sign_day,  # noqa: E402
-                             trade_line, verify_day, fly_message, wallet_set, wallet_set_hash)
+                             trade_line, verify_day, fly_message, wallet_set, wallet_set_hash, resolution_list, resolutions_hash)
 
 V = json.loads((pathlib.Path(__file__).parent.parent / "vectors.json").read_text())
 
@@ -98,9 +98,32 @@ def test_v2_wallet_set():
     assert list(json.loads(fly_message(1, V["day"], 1, V["root"], w["wallets"]))) == ["v", "kind", "fly", "day", "wallets", "trades", "root"]
 
 
+def test_v3_resolutions():
+    """0.10.0: version 3 adds resolutions of earlier days' unsigned wallets (ERC-8547); same vector as the JavaScript package."""
+    w, r3 = V["v2"], V["v3"]
+    k = generate_key(V["seed"])
+    lines = V["lines"]
+    assert resolution_list(r3["resolutions_in"], V["day"]) == r3["resolutions"]
+    assert resolutions_hash(r3["resolutions_in"]) == r3["resolutions_hash"]
+    assert day_message(V["agent"], V["day"], len(lines), V["root"], w["wallets"], r3["resolutions"]) == r3["message"]
+    s3 = sign_day(V["agent"], V["day"], lines, k["secretKey"], wallets=w["wallets_in"], resolutions=r3["resolutions_in"])
+    assert s3["message"] == r3["message"] and s3["resolutions"] == r3["resolutions"]
+    assert verify_day({"day": V["day"], "trades": lines, "root": V["root"], "wallets": w["wallets"], "resolutions": r3["resolutions"],
+                       "message": r3["message"], "signature": r3["signature"]}, V["agent"], V["public_key"])   # made by the JavaScript package
+    assert verify_day(s3, V["agent"], k["publicKey"])
+    flipped = [dict(x, **{"as": "disown" if x["as"] == "adopt" else "adopt"}) if i else x for i, x in enumerate(s3["resolutions"])]
+    assert not verify_day({**s3, "resolutions": flipped}, V["agent"], k["publicKey"])
+    try:
+        sign_day(V["agent"], V["day"], lines, k["secretKey"], wallets=w["wallets_in"], resolutions=[{"day": V["day"], "wallet": w["wallets"][0], "as": "adopt"}])
+        raise AssertionError("a resolution of the same day was accepted")
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     test_vector()
     test_sign_and_tamper()
     test_check_log()
     test_v2_wallet_set()
+    test_v3_resolutions()
     print("all ok")

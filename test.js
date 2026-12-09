@@ -1,6 +1,6 @@
 // npm test: the package on its own (format, signing, tampering, the shared test vector with the Python package)
 import { readFileSync } from "node:fs";
-import { agentFileEntry, attestationLeaf, checkLog, dayMessage, flyMessage, leafOf, generateKey, merkleRoot, rootFromProof, signDay, tamper, tradeLine, verifyDay, walletSet, walletSetHash } from "./index.js";
+import { agentFileEntry, attestationLeaf, checkLog, dayMessage, flyMessage, leafOf, generateKey, merkleRoot, resolutionList, resolutionsHash, rootFromProof, signDay, tamper, tradeLine, verifyDay, walletSet, walletSetHash } from "./index.js";
 
 let failed = 0;
 const check = (name, ok, detail = "") => { console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? `  (${detail})` : ""}`); if (!ok) failed++; };
@@ -62,6 +62,19 @@ check("pq-leaf-v2 leaf matches the vector", attestationLeaf(v.message, v.signatu
   check("v2: not without its set", !verifyDay({ ...s2, wallets: undefined }, v.agent, k.publicKey));
   let bad = false; try { signDay({ agentId: v.agent, day: v.day, lines, secretKey: k.secretKey, wallets: ["0x12"] }); } catch { bad = true; }
   check("v2: a non-address in the set is refused", bad);
+  // 0.10.0: version 3 adds resolutions of earlier days' unsigned wallets (ERC-8547); same vector as the Python package
+  const r3 = v.v3;
+  check("v3: resolutions are lowercased and sorted by day then wallet", JSON.stringify(resolutionList(r3.resolutions_in, v.day)) === JSON.stringify(r3.resolutions));
+  check("v3: hash and message match the vector", resolutionsHash(r3.resolutions_in) === r3.resolutions_hash
+    && dayMessage(v.agent, v.day, lines.length, v.root, w.wallets, r3.resolutions) === r3.message && JSON.parse(r3.message).v === 3);
+  const s3 = signDay({ agentId: v.agent, day: v.day, lines, secretKey: k.secretKey, wallets: w.wallets_in, resolutions: r3.resolutions_in });
+  check("v3: signDay makes the vector's message", s3.message === r3.message && JSON.stringify(s3.resolutions) === JSON.stringify(r3.resolutions));
+  check("v3: the vector's signature verifies here", verifyDay({ day: v.day, trades: lines, root: v.root, wallets: w.wallets, resolutions: r3.resolutions, message: r3.message, signature: r3.signature }, v.agent, v.public_key));
+  check("v3: verifies; not with a resolution flipped or dropped", verifyDay(s3, v.agent, k.publicKey)
+    && !verifyDay({ ...s3, resolutions: s3.resolutions.map((x, i) => (i ? { ...x, as: x.as === "adopt" ? "disown" : "adopt" } : x)) }, v.agent, k.publicKey)
+    && !verifyDay({ ...s3, resolutions: s3.resolutions.slice(1) }, v.agent, k.publicKey));
+  let bad3 = false; try { signDay({ agentId: v.agent, day: v.day, lines, secretKey: k.secretKey, wallets: w.wallets_in, resolutions: [{ day: v.day, wallet: w.wallets[0], as: "adopt" }] }); } catch { bad3 = true; }
+  check("v3: a resolution must name an earlier day", bad3);
   check("10-field lines sign (0.4.0 tradeLine with chain/token)", verifyDay(signDay({ agentId: v.agent, day: v.day, secretKey: k.secretKey,
     lines: [tradeLine({ time: 0, symbol: "NVDA", side: "buy", tx: "0x" + "1".repeat(64), chain: "eip155:4663", token: "0x" + "a".repeat(40) })] }), v.agent, k.publicKey));
   const log2 = { agent: v.agent, day: v.day, public_key: k.publicKey, trades: lines, root: v.root, message: s2.message, signature: s2.signature,

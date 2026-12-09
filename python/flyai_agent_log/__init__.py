@@ -27,7 +27,7 @@ __all__ = [
     "day_message", "sign_day", "verify_day", "root_from_proof", "Client", "ApiError",
     "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper", "attestation_leaf", "leaf_of",
     "wallet_set", "wallet_set_hash"]
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 ALG = "ML-DSA-65"
 SERVER = "https://flyai-mine.fly.dev"
@@ -146,6 +146,38 @@ def wallet_set_hash(wallets) -> str:
     return _hex(_k(json.dumps(wallet_set(wallets), separators=(",", ":")).encode()))
 
 
+def resolution_list(resolutions, before: str | None = None) -> list[dict]:
+    """Resolutions as version 3 signs them (ERC-8547, 2026-12-09): a later day settling earlier days' unsigned wallets.
+    as = "adopt" (the wallet was the agent's that day) or "disown" (it never was). Lowercase, sorted by day then wallet,
+    one per (day, wallet), each day before `before`. Raises otherwise."""
+    rs = sorted(({"day": str(r["day"]), "wallet": str(r["wallet"]).lower(), "as": r["as"]} for r in (resolutions or [])),
+                key=lambda r: (r["day"], r["wallet"]))
+    if not 1 <= len(rs) <= 64:
+        raise ValueError("1 to 64 resolutions")
+    for r in rs:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", r["day"]) or (before and r["day"] >= before):
+            raise ValueError(f"a resolution names an earlier day: {r['day']}")
+        if not re.fullmatch(r"0x[0-9a-f]{40}", r["wallet"]):
+            raise ValueError(f"not a wallet address: {r['wallet']}")
+        if r["as"] not in ("adopt", "disown"):
+            raise ValueError(f"a resolution is adopt or disown, not {r['as']}")
+    if len({(r["day"], r["wallet"]) for r in rs}) != len(rs):
+        raise ValueError("one resolution per (day, wallet)")
+    return rs
+
+
+def resolutions_hash(resolutions) -> str:
+    """keccak256 of the resolutions as a JSON array ({day, wallet, as}, no whitespace): the "resolves" field of version 3."""
+    return _hex(_k(json.dumps(resolution_list(resolutions), separators=(",", ":")).encode()))
+
+
+def _same_resolutions(rs, day) -> bool:
+    try:
+        return isinstance(rs, list) and [(r["day"], r["wallet"], r["as"]) for r in resolution_list(rs, day)] == [(r["day"], r["wallet"], r["as"]) for r in rs]
+    except Exception:
+        return False
+
+
 def _is_wallet_set(ws) -> bool:
     try:
         return isinstance(ws, list) and wallet_set(ws) == ws
@@ -153,13 +185,16 @@ def _is_wallet_set(ws) -> bool:
         return False
 
 
-def day_message(agent_id: int, day: str, trades: int, root: str, wallets: list[str] | None = None) -> str:
+def day_message(agent_id: int, day: str, trades: int, root: str, wallets: list[str] | None = None,
+                resolutions: list[dict] | None = None) -> str:
     """The exact text that is signed (byte-for-byte JavaScript's JSON.stringify of the same object). With wallets it
-    is version 2 (ERC-8547): it also signs the agent's wallet set for the day."""
-    m = {"v": 2 if wallets else 1, "kind": "erc8004 trade log", "chain": CHAIN_ID, "registry": IDENTITY_REGISTRY,
+    is version 2 (ERC-8547): it also signs the agent's wallet set for the day; with resolutions too, version 3."""
+    m = {"v": (3 if resolutions else 2) if wallets else 1, "kind": "erc8004 trade log", "chain": CHAIN_ID, "registry": IDENTITY_REGISTRY,
          "agent": int(agent_id), "day": day}
     if wallets:
         m["wallets"] = wallet_set_hash(wallets)
+        if resolutions:
+            m["resolves"] = resolutions_hash(resolutions)
     m.update({"trades": trades, "root": root})
     return json.dumps(m, separators=(",", ":"), ensure_ascii=False)
 
@@ -171,7 +206,8 @@ def _day_text(day) -> str:
     return d
 
 
-def sign_day(agent_id: int, day, lines: list[str], secret_key: str, wallets: list[str] | None = None) -> dict:
+def sign_day(agent_id: int, day, lines: list[str], secret_key: str, wallets: list[str] | None = None,
+             resolutions: list[dict] | None = None) -> dict:
     """Signs one UTC day's lines (strings from trade_line). Returns what submit_day sends. Give wallets (every address
     the agent acted from or held assets in that day) to sign a version 2 message: recommended (ERC-8547)."""
     d = _day_text(day)
@@ -180,11 +216,16 @@ def sign_day(agent_id: int, day, lines: list[str], secret_key: str, wallets: lis
             raise ValueError(f"not a trade line: {l!r}")
     root = merkle_root(lines)
     ws = wallet_set(wallets) if wallets else None
-    message = day_message(agent_id, d, len(lines), root, ws)
+    if resolutions and not ws:
+        raise ValueError("resolutions need the day's wallet set (version 3 builds on version 2)")
+    rs = resolution_list(resolutions, d) if resolutions else None
+    message = day_message(agent_id, d, len(lines), root, ws, rs)
     sig = ML_DSA_65.sign(_unhex(secret_key), message.encode(), deterministic=True)
     out = {"day": d, "trades": list(lines), "root": root}
     if ws:
         out["wallets"] = ws
+    if rs:
+        out["resolutions"] = rs
     out.update({"message": message, "signature": _hex(sig)})
     return out
 
@@ -192,11 +233,14 @@ def sign_day(agent_id: int, day, lines: list[str], secret_key: str, wallets: lis
 def verify_day(signed: dict, agent_id: int, public_key: str) -> bool:
     """Checks a signed day offline (what validators do first; they also look up each tx on chain)."""
     try:
-        v2 = json.loads(signed["message"]).get("v") == 2
+        mv = json.loads(signed["message"]).get("v")
+        v2, v3 = mv in (2, 3), mv == 3
         if v2 and not _is_wallet_set(signed.get("wallets")):
             return False
+        if v3 and not _same_resolutions(signed.get("resolutions"), signed["day"]):
+            return False
         return (signed["message"] == day_message(agent_id, signed["day"], len(signed["trades"]), signed["root"],
-                                                  signed["wallets"] if v2 else None)
+                                                  signed["wallets"] if v2 else None, signed["resolutions"] if v3 else None)
                 and merkle_root(signed["trades"]) == signed["root"]
                 and ML_DSA_65.verify(_unhex(public_key), signed["message"].encode(), _unhex(signed["signature"])))
     except Exception:
@@ -285,12 +329,18 @@ def check_log(log: dict, rpc: str = RPC, on_chain: bool = True) -> dict:
     add("signature", sig_ok, "ML-DSA-65 signature verifies with the published key" if sig_ok else "the signature does not match this message and key")
     n = len(log["trades"])
     try:   # version 2 signs the wallet set: the log carries it as signed_wallets (lowercase, unique, sorted)
-        v2 = json.loads(log["message"]).get("v") == 2
+        mv = json.loads(log["message"]).get("v")
+        v2 = mv in (2, 3)
     except Exception:
-        v2 = False
+        mv, v2 = 1, False
     sw = log.get("signed_wallets") if v2 and _is_wallet_set(log.get("signed_wallets")) else None
-    canonical = None if v2 and not sw else (fly_message(log["fly"], log["day"], n, log["root"], sw) if is_fly
-                                            else day_message(log["agent"], log["day"], n, log["root"], sw))
+    v3 = v2 and mv == 3
+    try:   # version 3 also signs resolutions of earlier days' unsigned wallets
+        rs = resolution_list(log.get("resolutions"), log["day"]) if v3 else None
+    except Exception:
+        rs = None
+    canonical = None if (v2 and not sw) or (v3 and not rs) else (fly_message(log["fly"], log["day"], n, log["root"], sw) if is_fly
+                                                                   else day_message(log["agent"], log["day"], n, log["root"], sw, rs))
     who = f"fly #{log['fly']}" if is_fly else f"agent {log['agent']}"
     ws_text = f", {len(sw)} wallets" if sw else ""
     add("message", log["message"] == canonical, f"signed text names {who}, {log['day']}, {n} trades{ws_text} and the root"
