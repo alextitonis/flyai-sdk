@@ -109,6 +109,12 @@ def open_record(blob: str, phrase: str) -> dict:
         raise ValueError("this record wasn't sealed with these 24 words") from None
 
 
+# FreshnessRegistry on Robinhood Chain (reserve-then-sign; deployed 2026-12-09, proxy behind the 30-day timelock, Sourcify exact)
+FRESHNESS_REGISTRY = "0x5a3f962b1A7162884272b6B84b308845798138A0"
+_RESERVE_SEL = "92499143"        # reserve(address,uint64,bytes32,uint64)
+_RESERVATION_SEL = "93252e3a"    # reservation(address,address,uint64)
+
+
 class NoRecordError(RuntimeError):
     """This device can't prove the vault's current one-time key is unused."""
 
@@ -282,7 +288,7 @@ class _AccountBackend:
 class Agent:
     def __init__(self, private_key: str | None = None, wallet=None, phrase: str | None = None, log_seed: str | None = None,
                  agent_id: int | None = None, state_dir: str = ".flyai-agent", rpc: str = RPC, vault: str = VAULT,
-                 chain_id: int = CHAIN_ID, server: str = SERVER, relay: str = RELAY, backup=None, account=None):
+                 chain_id: int = CHAIN_ID, server: str = SERVER, relay: str = RELAY, backup=None, account=None, freshness=None):
         self.wallet = wallet or (KeyWallet(private_key, rpc, chain_id) if private_key else None)
         if not self.wallet or not getattr(self.wallet, "address", None) or not hasattr(self.wallet, "send_transaction"):
             raise ValueError("give private_key, or a wallet with address and send_transaction")
@@ -298,6 +304,13 @@ class Agent:
         else:
             self.vault = Vault(rpc=rpc, vault=vault, chain_id=chain_id)
         self.state_dir = Path(state_dir)
+        # reserve-then-sign (0.12.0, optional): freshness from the chain instead of this device's own memory
+        self.freshness = None
+        if freshness:
+            reg = freshness if isinstance(freshness, str) else ((freshness.get("registry") if isinstance(freshness, dict) else None) or FRESHNESS_REGISTRY)
+            if not reg:
+                raise ValueError("freshness: no FreshnessRegistry on this chain yet: pass {'registry': ...}")
+            self.freshness = {"registry": reg, "confirmations": int((freshness.get("confirmations", 2) if isinstance(freshness, dict) else 2))}
         self.backup = backup
         self.agent_id = None if agent_id in (None, "") else int(agent_id)
         self._phrase = phrase
@@ -763,11 +776,57 @@ class Agent:
             return {"index": 0, "can_sign": False, "why": "no vault yet"}
         journal = self._read("pending.json", {})
         kept = journal.get(self._slot(a["index"]))
+        if self.freshness:
+            st = self._check_slot(a["index"], kept if kept and kept.get("key") == a["key"] else None)
+            if st == "taken":
+                return {"index": a["index"], "can_sign": False, "why": "reserved on chain for a call this device doesn't hold"}
+            if st == "ours":
+                return {"index": a["index"], "can_sign": True, "why": "a signed call is waiting: it will be sent again"}
+            return {"index": a["index"], "can_sign": True, "why": "the key is free on chain: it will be reserved before signing"}
         if kept and kept.get("key") == a["key"]:
             return {"index": a["index"], "can_sign": True, "why": "a signed call is waiting: it will be sent again"}
         if self._knows_unused(a["index"], journal):
             return {"index": a["index"], "can_sign": True, "why": "this device knows the key is unused"}
         return {"index": a["index"], "can_sign": False, "why": "no record of this key on this device"}
+
+    # ---- reserve-then-sign (0.12.0, flytrade/QUANTUM-RECORD-COMMITMENT.md): same rules as the JavaScript agent ----
+    def _reservation(self, index: int) -> dict:
+        try:
+            r = self.vault._rpc("eth_call", [{"to": self.freshness["registry"], "data": "0x" + _RESERVATION_SEL + _word(self.address)
+                                              + _word(self.vault.vault) + _word(int(index))}, "latest"])
+        except Exception as e:
+            raise RuntimeError(f"couldn't read the FreshnessRegistry, so nothing was signed ({e})")
+        if not isinstance(r, str) or len(r) < 2 + 64 * 3:
+            raise RuntimeError("couldn't read the FreshnessRegistry, so nothing was signed")
+        d = "0x" + r[2:66]
+        return {"digest": d, "deadline": int(r[66:130], 16), "empty": int(d, 16) == 0}
+
+    def _reserve(self, index: int, digest: str, deadline) -> None:
+        try:
+            r = self.send({"to": self.freshness["registry"], "value": 0, "data": "0x" + _RESERVE_SEL + _word(self.vault.vault)
+                           + _word(int(index)) + digest[2:].lower().rjust(64, "0") + _word(int(deadline))})
+        except Exception as e:
+            try:
+                now = self._reservation(index)
+            except Exception:
+                now = None
+            if now and not now["empty"] and now["digest"].lower() != digest.lower():
+                raise RuntimeError(f"key #{int(index) + 1} was just reserved by another device for another call: this one was not sent")
+            raise RuntimeError(f"couldn't reserve key #{int(index) + 1}: {e}")
+        for _ in range(600):                          # finality: N blocks on top of the reservation
+            if int(self.vault._rpc("eth_blockNumber", []), 16) >= r["block"] + self.freshness["confirmations"]:
+                break
+            time.sleep(0.5)
+        if self._reservation(index)["digest"].lower() != digest.lower():
+            raise RuntimeError(f"key #{int(index) + 1}'s reservation didn't hold: nothing was sent")
+
+    def _check_slot(self, index: int, kept) -> str:
+        slot = self._reservation(index)
+        if slot["empty"]:
+            return "free"
+        if kept and str(kept.get("digest", "")).lower() == slot["digest"].lower():
+            return "ours"
+        return "taken"
 
     def _one_time(self, kind: str, ask, prepare) -> dict:
         a = self.vault.account(self.address)
@@ -776,7 +835,12 @@ class Agent:
         journal = self._read("pending.json", {})
         slot = self._slot(a["index"])
         kept = journal.get(slot) if journal.get(slot, {}).get("key") == a["key"] else None
-        if kept and int(kept["deadline"]) < self.vault.now() + 60:
+        on_chain = self._check_slot(a["index"], kept) if self.freshness else None     # raises: fail closed
+        if on_chain == "taken":
+            raise RuntimeError(f"key #{a['index'] + 1} is reserved on chain for a call this device doesn't hold (another device signed it). "
+                               "Send it from that device, or start a recovery (start_recovery). Nothing was signed.")
+        # a reserved call that expired can't be swapped for a new one (the slot names it): send it as it is
+        if kept and on_chain != "ours" and int(kept["deadline"]) < self.vault.now() + 60:
             if kept.get("sent"):
                 raise RuntimeError(f"key #{a['index'] + 1} signed a {kept['kind']} that expired after it was sent, so that signature "
                                    "may be public. Signing again with this key could let someone forge a third. Start a recovery "
@@ -787,7 +851,7 @@ class Agent:
             raise RuntimeError(f"key #{a['index'] + 1} already signed a different {kept['kind']} ({json.dumps(kept.get('ask'))}). "
                                "Call resend_pending() to finish it first; a one-time key can't sign two different calls.")
         if not kept:
-            if not self._knows_unused(a["index"], journal):
+            if not self.freshness and not self._knows_unused(a["index"], journal):
                 raise NoRecordError(a["index"])
             p = prepare()
             kept = {"kind": p["kind"], "owner": p["owner"], "index": str(p["index"]), "key": p["key"], "digest": p["digest"],
@@ -795,6 +859,8 @@ class Agent:
                     "at": datetime.now(timezone.utc).isoformat()}
             journal[slot] = kept
             self._write("pending.json", journal)          # on disk before any node sees the signature
+        if self.freshness and on_chain != "ours":
+            self._reserve(a["index"], kept["digest"], kept["deadline"])     # mined (and N blocks deep) before it leaves
         journal[slot] = {**kept, "sent": True}
         self._write("pending.json", journal)
         self._save_backup(True)                        # and backed up before it leaves this device

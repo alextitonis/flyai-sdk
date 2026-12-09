@@ -45,7 +45,9 @@ export declare class NoRecordError extends Error { code: "no-record"; index: num
 
 export interface AgentOptions {
   privateKey?: Hex; wallet?: WalletLike; phrase?: string; logSeed?: Hex; agentId?: number | string;
-  store: Store; backup?: RecordBackup; /** account mode: the agent's assets live in its own Quantum Account */ account?: { factory: string } | string; rpc?: string; vault?: string; chainId?: number; server?: string; relay?: string;
+  store: Store; backup?: RecordBackup; /** account mode: the agent's assets live in its own Quantum Account */ account?: { factory: string } | string;
+  /** reserve-then-sign (0.12.0): freshness from the FreshnessRegistry instead of this device's memory */
+  freshness?: { registry?: string; confirmations?: number } | string; rpc?: string; vault?: string; chainId?: number; server?: string; relay?: string;
 }
 export interface SwapQuote { from: string; to: string; amountIn: bigint; amountOut: bigint; amountOutText: string | null; minOut: bigint | null; fees: unknown; quote: unknown; at: number; appFee: { recipient: string; bps: number } | null }
 export interface AgentStatus {
@@ -112,3 +114,5 @@ export declare class Agent {
 export interface AgentTool { name: string; description: string; input_schema: { type: "object"; properties: Record<string, unknown>; required?: string[] }; run(input?: Record<string, unknown>): Promise<unknown> }
 /** Tool definitions for any function-calling model (Claude tool use, OpenAI tools, MCP), each with run(input). */
 export declare function agentTools(agent: Agent): AgentTool[];
+/** FreshnessRegistry on Robinhood Chain */
+export declare const FRESHNESS_REGISTRY: string;

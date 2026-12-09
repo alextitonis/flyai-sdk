@@ -307,6 +307,18 @@ a recovery, or, only if you are sure, `trustCurrentKey()`.
 | Can this device sign? | `recordState()` | `record_state()` |
 | The user's word that no other device signed | `trustCurrentKey()` | `trust_current_key()` |
 
+**Reserve then sign (0.12.0, optional).** For accounts where a second device should be able to sign without the
+first one's record, turn on `freshness`. Before signing with key #i, the agent reserves the digest it's about to sign in
+the FreshnessRegistry, from its own wallet, and the signature leaves only once that reservation is `confirmations`
+blocks deep. Each slot is write-once: if two devices race, the chain picks one and the other signs nothing. A device
+that finds the slot taken can only send the call named there (if it holds it). If the registry can't be read, nothing
+is signed. Every action becomes two transactions (the reservation, then the call). The registry on Robinhood Chain is
+`0x5a3f962b1A7162884272b6B84b308845798138A0` (upgrades only through the same 30-day timelock as the vault).
+
+```js
+new Agent({ ..., freshness: true })     // or { confirmations: 2 }; Python: freshness=True
+```
+
 `flyaiBackup()` keeps only the sealed record on fly.ai's server (it can't read it), and only the vault owner's wallet can
 replace it: each upload is signed. Any other place works too: `backup` is just `{ save(blob), load() }`. If a backup is
 set and fails, the signature never leaves the device. Command line: `flyai-agent-log agent record [--import … |

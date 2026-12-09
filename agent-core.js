@@ -40,6 +40,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isAddr = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a));
 /** Relay's API (swaps). */
 export const RELAY = "https://api.relay.link";
+/** FreshnessRegistry on Robinhood Chain (reserve-then-sign; deployed 2026-12-09, proxy behind the 30-day timelock, Sourcify exact) */
+export const FRESHNESS_REGISTRY = "0x5a3f962b1A7162884272b6B84b308845798138A0";
+const RESERVE_SEL = "92499143";        // reserve(address,uint64,bytes32,uint64)
+const RESERVATION_SEL = "93252e3a";    // reservation(address,address,uint64)
 const word = (v) => (typeof v === "string" && v.startsWith("0x") && v.length === 42 ? v.slice(2).toLowerCase().padStart(64, "0") : BigInt(v).toString(16).padStart(64, "0"));
 /** An ABI-encoded string return (or a bytes32 one, as some old tokens give). */
 function abiString(r) {
@@ -231,7 +235,7 @@ export class Agent {
    *                      { save(blob), load() } (e.g. flyaiBackup(agent), or your own). Optional, but without it a
    *                      vault restored on another device can't sign until the record is brought over.
    */
-  constructor({ privateKey, wallet, phrase, logSeed, agentId, store, backup, account, rpc = RPC, vault = VAULT, chainId = CHAIN_ID, server = SERVER, relay = RELAY } = {}) {
+  constructor({ privateKey, wallet, phrase, logSeed, agentId, store, backup, account, freshness, rpc = RPC, vault = VAULT, chainId = CHAIN_ID, server = SERVER, relay = RELAY } = {}) {
     this.wallet = wallet ?? (privateKey ? new KeyWallet(privateKey, { rpc, chainId }) : null);
     if (!this.wallet?.address || typeof this.wallet.sendTransaction !== "function") throw new Error("give privateKey, or a wallet with address and sendTransaction");
     this.address = checksum(this.wallet.address);
@@ -246,6 +250,10 @@ export class Agent {
     if (!store || typeof store.read !== "function" || typeof store.write !== "function") throw new Error("give a store with read(name) and write(name, text)");
     this.store = store;
     this.backup = backup ?? null;
+    // reserve-then-sign (0.12.0, optional): freshness from the chain instead of this device's own memory
+    this.freshness = freshness ? { registry: typeof freshness === "string" ? freshness : (freshness.registry ?? FRESHNESS_REGISTRY),
+      confirmations: Number(freshness.confirmations ?? 2) } : null;
+    if (this.freshness && !this.freshness.registry) throw new Error("freshness: no FreshnessRegistry on this chain yet: pass { registry }");
     this.relay = relay;
     this.agentId = agentId === undefined || agentId === null || agentId === "" ? null : Number(agentId);
     this.#phrase = phrase ?? null;
@@ -651,6 +659,12 @@ export class Agent {
     const a = await this.vault.account(this.address);
     if (ZERO_KEY.test(a.key)) return { index: 0, canSign: false, why: "no vault yet" };
     const journal = this.#read("pending.json", {}), kept = journal[this.#slot(a.index)];
+    if (this.freshness) {
+      const st = await this.#checkSlot(a.index, kept && kept.key === a.key ? kept : null);
+      if (st === "taken") return { index: Number(a.index), canSign: false, why: "reserved on chain for a call this device doesn't hold" };
+      if (st === "ours") return { index: Number(a.index), canSign: true, why: "a signed call is waiting: it will be sent again" };
+      return { index: Number(a.index), canSign: true, why: "the key is free on chain: it will be reserved before signing" };
+    }
     if (kept && kept.key === a.key) return { index: Number(a.index), canSign: true, why: "a signed call is waiting: it will be sent again" };
     return this.#knowsUnused(a.index, journal) ? { index: Number(a.index), canSign: true, why: "this device knows the key is unused" }
       : { index: Number(a.index), canSign: false, why: "no record of this key on this device" };
@@ -658,6 +672,40 @@ export class Agent {
   #sameAsk(p, w) {
     return p.kind === w.kind && (w.kind === "cancelRecovery" || json(p.ask) === json(w.ask ?? null));
   }
+  // ---- reserve-then-sign (0.12.0, flytrade/QUANTUM-RECORD-COMMITMENT.md) ----
+  // With `freshness`, a key is fresh when its slot in the FreshnessRegistry is empty: this device reserves the digest it
+  // is about to sign there, from its wallet, and the signature leaves only once that reservation is `confirmations`
+  // blocks deep. A slot taken by another digest means another device got there first: only that digest may be sent,
+  // from a device that holds it. Can't read the registry: nothing is signed (fail closed).
+  async #reservation(index) {
+    const r = await this.rpc.call("eth_call", [{ to: this.freshness.registry,
+      data: "0x" + RESERVATION_SEL + word(this.address) + word(this.vault.vault) + word(index) }, "latest"]);
+    if (typeof r !== "string" || r.length < 2 + 64 * 3) throw new Error("couldn't read the FreshnessRegistry, so nothing was signed");
+    return { digest: "0x" + r.slice(2, 66), deadline: BigInt("0x" + r.slice(66, 130)), empty: /^0x0{64}$/.test("0x" + r.slice(2, 66)) };
+  }
+  async #reserve(index, digest, deadline) {
+    const r = await this.send({ to: this.freshness.registry, value: 0n,
+      data: "0x" + RESERVE_SEL + word(this.vault.vault) + word(index) + String(digest).slice(2).toLowerCase().padStart(64, "0") + word(deadline) })
+      .catch(async (e) => {
+        const now = await this.#reservation(index).catch(() => null);
+        throw new Error(now && !now.empty && now.digest.toLowerCase() !== String(digest).toLowerCase()
+          ? `key #${BigInt(index) + 1n} was just reserved by another device for another call: this one was not sent` : `couldn't reserve key #${BigInt(index) + 1n}: ${e.message}`);
+      });
+    for (let i = 0; i < 600; i++) {                                  // finality: N blocks on top of the reservation
+      if (Number(BigInt(await this.rpc.call("eth_blockNumber"))) >= r.block + this.freshness.confirmations) break;
+      await sleep(500);
+    }
+    const now = await this.#reservation(index);
+    if (now.digest.toLowerCase() !== String(digest).toLowerCase()) throw new Error(`key #${BigInt(index) + 1n}'s reservation didn't hold: nothing was sent`);
+  }
+  /** Where key #index stands in the FreshnessRegistry, against what this device holds. */
+  async #checkSlot(index, kept) {
+    const slot = await this.#reservation(index);
+    if (slot.empty) return "free";
+    if (kept && String(kept.digest).toLowerCase() === slot.digest.toLowerCase()) return "ours";
+    return "taken";
+  }
+
   /**
    * Sign with the current one-time key and send, through the journal. A call already signed with this key is sent
    * again instead (if it is the same ask); a different ask with the same key is refused.
@@ -669,7 +717,12 @@ export class Agent {
     const journal = this.#read("pending.json", {});
     const slot = this.#slot(a.index);
     let kept = journal[slot]?.key === a.key ? journal[slot] : null;
-    if (kept && BigInt(kept.deadline) < (await this.vault.now()) + 60n) {
+    const onChain = this.freshness ? await this.#checkSlot(a.index, kept) : null;    // throws: fail closed
+    if (onChain === "taken") throw new Error(`key #${a.index + 1n} is reserved on chain for a call this device doesn't hold (another device signed it). `
+      + "Send it from that device, or start a recovery (startRecovery). Nothing was signed.");
+    // a reserved call that expired can't be swapped for a new one (the slot names it): send it as it is. A Quantum
+    // Account then uses the key and runs nothing (SignedTooLate), which frees the next key.
+    if (kept && onChain !== "ours" && BigInt(kept.deadline) < (await this.vault.now()) + 60n) {
       if (kept.sent) throw new Error(`key #${a.index + 1n} signed a ${kept.kind} that expired after it was sent, so that signature may be public. `
         + "Signing again with this key could let someone forge a third. Start a recovery with a new phrase instead (startRecovery).");
       delete journal[slot]; kept = null;                           // never left this machine: safe to sign again
@@ -677,12 +730,13 @@ export class Agent {
     if (kept && !this.#sameAsk(kept, ask)) throw new Error(`key #${a.index + 1n} already signed a different ${kept.kind} `
       + `(${JSON.stringify(kept.ask)}). Call resendPending() to finish it first; a one-time key can't sign two different calls.`);
     if (!kept) {
-      if (!this.#knowsUnused(a.index, journal)) throw new NoRecordError(Number(a.index));
+      if (!this.freshness && !this.#knowsUnused(a.index, journal)) throw new NoRecordError(Number(a.index));
       const p = await prepare();
       kept = { ...plain(p), ask: plain(ask.ask ?? null), sent: false, at: new Date().toISOString() };
       journal[slot] = kept;
       this.#write("pending.json", journal);                       // on disk before any node sees the signature
     }
+    if (this.freshness && onChain !== "ours") await this.#reserve(a.index, kept.digest, kept.deadline);   // mined first
     journal[slot] = { ...kept, sent: true };
     this.#write("pending.json", journal);
     await this.#saveBackup(true);                                  // and backed up before it leaves this device
