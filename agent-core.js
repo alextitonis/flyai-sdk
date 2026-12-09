@@ -21,7 +21,8 @@
  */
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
-import { CHAIN_ID, RPC, TOKENS, VAULT, Vault, approveTx, depositEthTx, depositTx, finishRecoveryTx, newPhrase, phraseValid, setupTx } from "./vault.js";
+import { gcm } from "@noble/ciphers/aes.js";
+import { CHAIN_ID, RPC, TOKENS, VAULT, Vault, approveTx, depositEthTx, depositTx, finishRecoveryTx, newPhrase, phraseValid, seedOf, setupTx } from "./vault.js";
 import { Client, SERVER, generateKey, signDay, tradeLine } from "./index.js";
 
 const ZERO_KEY = /^0x0{64}$/;
@@ -78,6 +79,14 @@ export function checksum(a) {
   const h = hex(keccak_256(new TextEncoder().encode(s))).slice(2);
   return "0x" + [...s].map((c, i) => (parseInt(h[i], 16) >= 8 ? c.toUpperCase() : c)).join("");
 }
+/** EIP-191 personal_sign of `text`: 65 bytes r || s || v (v = 27 or 28), as wallets return it. */
+export function signMessage(text, privateKey) {
+  const m = new TextEncoder().encode(String(text));
+  const hash = keccak_256(cat(new TextEncoder().encode(`Ethereum Signed Message:
+${m.length}`), m));
+  const sig = secp256k1.sign(hash, unhex(privateKey), { prehash: false, format: "recovered", lowS: true });
+  return hex(cat(sig.slice(1, 65), Uint8Array.of(27 + sig[0])));
+}
 /** Sign an EIP-1559 transaction: returns the raw transaction (0x02…) ready for eth_sendRawTransaction. */
 export function signTransaction(t, privateKey) {
   const fields = [BigInt(t.chainId), BigInt(t.nonce), BigInt(t.maxPriorityFeePerGas), BigInt(t.maxFeePerGas), BigInt(t.gas),
@@ -111,6 +120,7 @@ export class KeyWallet {
     this.chainId = chainId;
   }
   #key;
+  async signMessage(text) { return signMessage(text, this.#key); }
   async sendTransaction({ to, data = "0x", value = 0n, gas }) {
     const [nonce, gasPrice, tip] = await Promise.all([
       this.rpc.call("eth_getTransactionCount", [this.address, "pending"]),
@@ -122,6 +132,35 @@ export class KeyWallet {
     const raw = signTransaction({ chainId: this.chainId, nonce: BigInt(nonce), maxPriorityFeePerGas: BigInt(tip),
       maxFeePerGas: BigInt(gasPrice) * 2n + BigInt(tip), gas: (BigInt(est) * 13n) / 10n, to, value: BigInt(value), data }, this.#key);
     return this.rpc.call("eth_sendRawTransaction", [raw]);
+  }
+}
+
+// ---- the signing record, encrypted under the 24 words ----
+
+const RECORD_TAG = new TextEncoder().encode("fly.ai QuantumVault journal v1|");
+const b64u = (b) => { let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
+const unb64u = (t) => Uint8Array.from(atob(t.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (t.length % 4)) % 4)), (c) => c.charCodeAt(0));
+/** The AES-256 key that seals a vault's signing record: keccak256("fly.ai QuantumVault journal v1|" || seed). */
+export const recordKey = (phrase) => keccak_256(cat(RECORD_TAG, seedOf(phrase)));
+/** Seal a record object: "fqj1." + base64url(iv(12) || AES-256-GCM ciphertext || tag(16)). */
+export function sealRecord(record, phrase) {
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  return "fqj1." + b64u(cat(iv, gcm(recordKey(phrase), iv).encrypt(new TextEncoder().encode(JSON.stringify(record)))));
+}
+export function openRecord(blob, phrase) {
+  if (!String(blob).startsWith("fqj1.")) throw new Error("not a vault signing record (fqj1.…)");
+  const raw = unb64u(String(blob).slice(5).trim());
+  try { return JSON.parse(new TextDecoder().decode(gcm(recordKey(phrase), raw.slice(0, 12)).decrypt(raw.slice(12)))); }
+  catch { throw new Error("this record wasn't sealed with these 24 words"); }
+}
+
+/** Thrown when this device can't prove the vault's current one-time key is unused. */
+export class NoRecordError extends Error {
+  constructor(index) {
+    super(`this device has no record of one-time key #${index + 1}: another device with the same 24 words may already have `
+      + "signed with it. Restore the signing record (restoreRecord or importRecord), or start a recovery. Only if you are sure "
+      + "no other device signed anything that wasn't mined, call trustCurrentKey().");
+    this.code = "no-record"; this.index = index;
   }
 }
 
@@ -149,8 +188,11 @@ export class Agent {
    * @param o.logSeed     32-byte hex seed of the agent's ML-DSA-65 log key (for recordTrade / submitDay)
    * @param o.agentId     the agent's ERC-8004 id (for submitDay)
    * @param o.store       where the journal, day logs and a made phrase live: { read(name), write(name, text) }
+   * @param o.backup      where the sealed signing record is copied BEFORE any signature leaves this device:
+   *                      { save(blob), load() } (e.g. flyaiBackup(agent), or your own). Optional, but without it a
+   *                      vault restored on another device can't sign until the record is brought over.
    */
-  constructor({ privateKey, wallet, phrase, logSeed, agentId, store, rpc = RPC, vault = VAULT, chainId = CHAIN_ID, server = SERVER, relay = RELAY } = {}) {
+  constructor({ privateKey, wallet, phrase, logSeed, agentId, store, backup, rpc = RPC, vault = VAULT, chainId = CHAIN_ID, server = SERVER, relay = RELAY } = {}) {
     this.wallet = wallet ?? (privateKey ? new KeyWallet(privateKey, { rpc, chainId }) : null);
     if (!this.wallet?.address || typeof this.wallet.sendTransaction !== "function") throw new Error("give privateKey, or a wallet with address and sendTransaction");
     this.address = checksum(this.wallet.address);
@@ -158,6 +200,7 @@ export class Agent {
     this.rpc = new Rpc(rpc);
     if (!store || typeof store.read !== "function" || typeof store.write !== "function") throw new Error("give a store with read(name) and write(name, text)");
     this.store = store;
+    this.backup = backup ?? null;
     this.relay = relay;
     this.agentId = agentId === undefined || agentId === null || agentId === "" ? null : Number(agentId);
     this.#phrase = phrase ?? null;
@@ -368,6 +411,8 @@ export class Agent {
       this.#phrase = phrase;
     }
     const r = await this.send(setupTx(phrase, this.address, { vault: this.vault.vault, chainId: this.vault.chainId }));
+    this.#setFresh(0);                                          // this device registered key #1: nobody has signed with it
+    await this.#saveBackup(false);
     return { ...r, address: this.address, phraseFile: made ? this.#where("vault-phrase.txt") : null,
       note: made ? "24 new words saved: back them up offline. With this wallet they are the only way to take tokens out." : undefined };
   }
@@ -390,6 +435,79 @@ export class Agent {
   }
 
   #slot(index) { return `${this.vault.vault.toLowerCase()}:${this.address.toLowerCase()}:${index}`; }
+  #recordId() { return `${this.vault.vault.toLowerCase()}:${this.address.toLowerCase()}`; }
+
+  // ---- the signing record: what this device knows about the current one-time key ----
+  // The chain can't show whether a key has signed something that was never mined. So this device signs at index i only
+  // if it holds the signed call for i (then it sends that same call again), or it knows i is unused: it set the vault
+  // up, its own signature at i-1 was mined, or the user said so (trustCurrentKey).
+  #fresh() { return this.#read("record.json", {})[this.#recordId()]?.fresh ?? null; }
+  #setFresh(index) {
+    const r = this.#read("record.json", {});
+    r[this.#recordId()] = { ...(r[this.#recordId()] ?? {}), fresh: Number(index), at: new Date().toISOString() };
+    this.#write("record.json", r);
+  }
+  #knowsUnused(index, journal) {
+    if (this.#fresh() === Number(index)) return true;
+    const prev = journal[this.#slot(BigInt(index) - 1n)];                 // our own call at i-1 moved the key to i
+    return !!(prev && (prev.done || prev.sent) && BigInt(index) > 0n);
+  }
+  /** What this device holds for this vault, sealed with the 24 words (a string you can keep anywhere). */
+  exportRecord() {
+    const id = this.#recordId(), journal = this.#read("pending.json", {});
+    // only the newest two keys matter (the current one, and the one before it that shows ours moved the vault on)
+    const mine = Object.entries(journal).filter(([k]) => k.startsWith(id + ":")).sort((x, y) => Number(y[0].split(":").pop()) - Number(x[0].split(":").pop()));
+    const entries = Object.fromEntries(mine.slice(0, 2));
+    return sealRecord({ v: 1, vault: this.vault.vault.toLowerCase(), owner: this.address.toLowerCase(), fresh: this.#fresh(), entries,
+      at: new Date().toISOString() }, this.#needPhrase());
+  }
+  /** Bring a sealed record onto this device (from exportRecord or a backup). Keeps whatever is newest. */
+  importRecord(blob) {
+    const r = openRecord(blob, this.#needPhrase());
+    if (r.vault !== this.vault.vault.toLowerCase() || r.owner !== this.address.toLowerCase()) throw new Error("that record is for another vault");
+    const journal = this.#read("pending.json", {});
+    for (const [k, v] of Object.entries(r.entries ?? {})) {
+      const mine = journal[k];
+      if (!mine || (!mine.done && v.done) || (!mine.sent && v.sent)) journal[k] = v;
+      else if (mine.digest && v.digest && mine.digest !== v.digest) throw new Error(`two different calls were signed with key #${Number(k.split(":").pop()) + 1}: don't sign again, start a recovery`);
+    }
+    this.#write("pending.json", journal);
+    if (r.fresh !== null && r.fresh !== undefined && (this.#fresh() === null || r.fresh > this.#fresh())) this.#setFresh(r.fresh);
+    return { entries: Object.keys(r.entries ?? {}).length, fresh: r.fresh, at: r.at };
+  }
+  /** Load the record from `backup` and bring it onto this device. */
+  async restoreRecord() {
+    if (!this.backup) throw new Error("no backup is set (give `backup` to the Agent)");
+    const blob = await this.backup.load(this.#backupCtx());
+    if (!blob) return { nothing: true };
+    return this.importRecord(blob);
+  }
+  /** The user's word that no other device signed with the current key and didn't send it. Unblocks signing. */
+  async trustCurrentKey() {
+    const a = await this.vault.account(this.address);
+    this.#setFresh(a.index);
+    await this.#saveBackup(false);
+    return { index: Number(a.index) };
+  }
+  #backupCtx() {
+    return { owner: this.address, vault: this.vault.vault, chainId: this.vault.chainId,
+      sign: typeof this.wallet.signMessage === "function" ? (text) => this.wallet.signMessage(text) : null };
+  }
+  /** Copy the sealed record to `backup`. `required`: a signature is about to leave, so a failure stops it. */
+  async #saveBackup(required) {
+    if (!this.backup) return;
+    try { await this.backup.save(this.exportRecord(), this.#backupCtx()); }
+    catch (e) { if (required) throw new Error(`couldn't back up the signing record, so the signature never left this device: ${e.message}`); }
+  }
+  /** Can this device sign with the vault's current key? { index, canSign, why } */
+  async recordState() {
+    const a = await this.vault.account(this.address);
+    if (ZERO_KEY.test(a.key)) return { index: 0, canSign: false, why: "no vault yet" };
+    const journal = this.#read("pending.json", {}), kept = journal[this.#slot(a.index)];
+    if (kept && kept.key === a.key) return { index: Number(a.index), canSign: true, why: "a signed call is waiting: it will be sent again" };
+    return this.#knowsUnused(a.index, journal) ? { index: Number(a.index), canSign: true, why: "this device knows the key is unused" }
+      : { index: Number(a.index), canSign: false, why: "no record of this key on this device" };
+  }
   #sameAsk(p, w) {
     return p.kind === w.kind && (w.kind !== "withdraw" || (json(p.ask) === json(w.ask)));
   }
@@ -411,6 +529,7 @@ export class Agent {
     if (kept && !this.#sameAsk(kept, ask)) throw new Error(`key #${a.index + 1n} already signed a different ${kept.kind} `
       + `(${JSON.stringify(kept.ask)}). Call resendPending() to finish it first; a one-time key can't sign two different calls.`);
     if (!kept) {
+      if (!this.#knowsUnused(a.index, journal)) throw new NoRecordError(Number(a.index));
       const p = await prepare();
       kept = { ...plain(p), ask: plain(ask.ask ?? null), sent: false, at: new Date().toISOString() };
       journal[slot] = kept;
@@ -418,10 +537,13 @@ export class Agent {
     }
     journal[slot] = { ...kept, sent: true };
     this.#write("pending.json", journal);
+    await this.#saveBackup(true);                                  // and backed up before it leaves this device
     const r = await this.send({ ...kept.tx, value: BigInt(kept.tx.value ?? 0) });
     const after = this.#read("pending.json", {});
     after[slot] = { ...after[slot], hash: r.hash, done: true };
     this.#write("pending.json", after);
+    this.#setFresh(a.index + 1n);                                  // our signature moved the vault to the next key
+    await this.#saveBackup(false);
     return { ...r, keyIndex: Number(a.index), kind: kept.kind };
   }
 
@@ -462,7 +584,13 @@ export class Agent {
     return { ...s, ...(save ? { newPhraseFile: this.#where("vault-phrase.next.txt") } : { newPhrase: p }),
       note: "after 30 days run finishRecovery(); then the new phrase is the vault's" };
   }
-  async finishRecovery() { return this.send(finishRecoveryTx({ vault: this.vault.vault })); }
+  /** After the delay: the new phrase's key takes over (give the Agent the new phrase from then on). */
+  async finishRecovery() {
+    const r = await this.send(finishRecoveryTx({ vault: this.vault.vault }));
+    const a = await this.vault.account(this.address);
+    this.#setFresh(a.index);                                       // the new phrase has never signed
+    return r;
+  }
   async cancelRecovery() {
     const phrase = this.#needPhrase();
     return this.#oneTime({ kind: "cancelRecovery", ask: null }, () => this.vault.prepareCancelRecovery({ phrase, owner: this.address }));
@@ -478,7 +606,9 @@ export class Agent {
       address: this.address, chainId: this.vault.chainId, walletEth: await this.format(TOKENS.ETH, eth),
       vault: { address: this.vault.vault, setUp: !ZERO_KEY.test(a.key), keyIndex: Number(a.index), phraseHere: !!this.#phraseOrNull(),
         recovery: a.recoveryAt ? new Date(a.recoveryAt * 1000).toISOString() : null, balances,
-        pending: kept && kept.key === a.key ? { kind: kept.kind, ask: kept.ask, sent: !!kept.sent, hash: kept.hash ?? null } : null },
+        pending: kept && kept.key === a.key ? { kind: kept.kind, ask: kept.ask, sent: !!kept.sent, hash: kept.hash ?? null } : null,
+        record: ZERO_KEY.test(a.key) ? null : (kept && kept.key === a.key) || this.#knowsUnused(a.index, this.#read("pending.json", {})) ? "known" : "missing",
+        backup: !!this.backup },
       log: { agentId: this.agentId, key: !!this.#logSeed },
     };
   }
@@ -509,6 +639,42 @@ export class Agent {
     const signed = signDay({ agentId: this.agentId, day: d, lines, secretKey: generateKey(this.#needLogSeed()).secretKey, wallets: [this.address] });
     return { day: d, trades: lines.length, ...(await this.client.submitDay(this.agentId, signed)) };
   }
+}
+
+// ---- a backup for the signing record on fly.ai's server ----
+
+/** The message the owner's wallet signs to store a sealed record (the server checks it). */
+export const recordBackupMessage = (owner, blob, ts) =>
+  `fly.ai vault record
+${String(owner).toLowerCase()}
+${hex(keccak_256(new TextEncoder().encode(blob)))}
+${ts}`;
+/**
+ * Keep the sealed signing record on fly.ai's mine server, so a vault restored on another device can sign. The record is
+ * sealed with the 24 words before it leaves (the server can't read it), and only the vault owner's wallet can replace
+ * it (each upload is signed). Needs a wallet that can sign messages (KeyWallet does).
+ */
+export function flyaiBackup({ server = SERVER } = {}) {
+  const url = (owner) => `${server}/api/vault/record/${String(owner).toLowerCase()}`;
+  return {
+    async save(blob, ctx) {
+      if (!ctx.sign) throw new Error("the wallet can't sign messages, so it can't back up to fly.ai");
+      const ts = Math.floor(Date.now() / 1000);
+      const signature = await ctx.sign(recordBackupMessage(ctx.owner, blob, ts));
+      const r = await fetch(url(ctx.owner), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ blob, ts, signature }) });
+      if (!r.ok) throw new Error(`fly.ai backup: ${(await r.json().catch(() => ({}))).error ?? r.status}`);
+    },
+    async load(ctx) {
+      const r = await fetch(url(ctx.owner));
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error(`fly.ai backup: ${r.status}`);
+      return (await r.json()).blob ?? null;
+    },
+  };
+}
+/** A backup kept in memory or any object with get/set (tests, or your own storage). */
+export function simpleBackup(box = {}) {
+  return { save: async (blob, ctx) => { box[ctx.owner.toLowerCase()] = blob; }, load: async (ctx) => box[ctx.owner.toLowerCase()] ?? null, box };
 }
 
 // ---- tools for LLM agents ----

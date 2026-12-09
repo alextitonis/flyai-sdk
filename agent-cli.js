@@ -4,6 +4,7 @@
 //   FLYAI_VAULT_PHRASE  the 24-word quantum phrase (else <state dir>/vault-phrase.txt; `setup` makes one)
 //   FLYAI_LOG_SEED      32-byte hex seed of the ML-DSA-65 log key (for log-key and submit)
 //   FLYAI_AGENT_ID      the agent's ERC-8004 id (for submit)
+//   FLYAI_RECORD_BACKUP flyai: back the signing record up to fly.ai before every signature (a restored device needs it)
 //
 //   status                                         wallet, vault balances, key index, pending signed call
 //   setup                                          set the vault up (once); makes the phrase if there is none
@@ -14,6 +15,8 @@
 //   send-nft --collection 0x… --id 7 --to 0x… [--amount 1]   send an NFT (ERC-721, or ERC-1155 with --amount)
 //   swap     --from ETH --to USDG --amount 0.01    swap in the wallet through Relay (quote: add --quote-only)
 //   token    --address 0x…                         name, symbol and decimals of a token
+//   record   [--import fqj1.…] [--restore] [--trust]   this device's signing record: show it sealed (default), bring one in,
+//                                                  load it from the backup, or say no other device signed (see the README)
 //   resend                                         send again a signed call that wasn't mined
 //   recover | cancel-recovery                      lost phrase (30-day takeover) | stop one with the current phrase
 //   log      --symbol FLYAI --side buy [--qty --usd --price --tx --tag]   add a line to today's log
@@ -48,6 +51,12 @@ export async function runAgent(argv) {
     swap: async (a) => { if (opt["quote-only"]) { const { quote, ...q } = await a.quoteSwap(need("from"), need("to"), String(need("amount"))); return q; }
       return a.swap(need("from"), need("to"), String(need("amount"))); },
     token: (a) => a.tokenInfo(need("address")),
+    record: async (a) => {
+      if (opt.import) return a.importRecord(String(opt.import));
+      if (opt.restore) return a.restoreRecord();
+      if (opt.trust) return a.trustCurrentKey();
+      return { ...(await a.recordState()), record: a.exportRecord() };
+    },
     resend: (a) => a.resendPending(),
     recover: (a) => a.startRecovery(),
     "cancel-recovery": (a) => a.cancelRecovery(),

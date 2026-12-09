@@ -20,6 +20,7 @@ Amounts are decimal strings in token units ("1.5") or ints in base units.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import time
@@ -29,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import SERVER, Client, generate_key, sign_day, trade_line
-from .vault import (CHAIN_ID, RPC, TOKENS, VAULT, Vault, _k, approve_tx, deposit_eth_tx, deposit_tx, new_phrase,
+from .vault import (CHAIN_ID, RPC, TOKENS, VAULT, Vault, _k, approve_tx, deposit_eth_tx, deposit_tx, finish_recovery_tx, new_phrase, seed_of,
                     phrase_valid, setup_tx)
 
 _ZERO = "0x" + "00" * 32
@@ -77,6 +78,95 @@ def _plain(v):
     return v
 
 
+# ---- the signing record, sealed under the 24 words (same format as the JavaScript package) ----
+
+_RECORD_TAG = b"fly.ai QuantumVault journal v1|"
+
+
+def record_key(phrase: str) -> bytes:
+    """The AES-256 key that seals a vault's signing record: keccak256("fly.ai QuantumVault journal v1|" || seed)."""
+    return _k(_RECORD_TAG + seed_of(phrase))
+
+
+def seal_record(record: dict, phrase: str) -> str:
+    """"fqj1." + base64url(iv(12) || AES-256-GCM ciphertext || tag(16))."""
+    from Crypto.Cipher import AES
+    iv = os.urandom(12)
+    ct, tag = AES.new(record_key(phrase), AES.MODE_GCM, nonce=iv).encrypt_and_digest(json.dumps(record, separators=(",", ":")).encode())
+    return "fqj1." + base64.urlsafe_b64encode(iv + ct + tag).decode().rstrip("=")
+
+
+def open_record(blob: str, phrase: str) -> dict:
+    from Crypto.Cipher import AES
+    if not str(blob).startswith("fqj1."):
+        raise ValueError("not a vault signing record (fqj1.…)")
+    t = str(blob)[5:].strip()
+    raw = base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))
+    try:
+        return json.loads(AES.new(record_key(phrase), AES.MODE_GCM, nonce=raw[:12]).decrypt_and_verify(raw[12:-16], raw[-16:]))
+    except ValueError:
+        raise ValueError("this record wasn't sealed with these 24 words") from None
+
+
+class NoRecordError(RuntimeError):
+    """This device can't prove the vault's current one-time key is unused."""
+
+    def __init__(self, index: int):
+        super().__init__(f"this device has no record of one-time key #{index + 1}: another device with the same 24 words may already "
+                         "have signed with it. Restore the signing record (restore_record or import_record), or start a recovery. Only "
+                         "if you are sure no other device signed anything that wasn't mined, call trust_current_key().")
+        self.code, self.index = "no-record", index
+
+
+def record_backup_message(owner: str, blob: str, ts: int) -> str:
+    """The message the owner's wallet signs to store a sealed record on fly.ai's server."""
+    return f"fly.ai vault record\n{owner.lower()}\n0x{_k(blob.encode()).hex()}\n{ts}"
+
+
+def flyai_backup(server: str = SERVER):
+    """Keep the sealed signing record on fly.ai's mine server (sealed before it leaves; only the owner's wallet can replace it)."""
+    def url(owner):
+        return f"{server}/api/vault/record/{owner.lower()}"
+
+    class _FlyaiBackup:
+        def save(self, blob: str, ctx: dict):
+            if not ctx.get("sign"):
+                raise RuntimeError("the wallet can't sign messages, so it can't back up to fly.ai")
+            ts = int(time.time())
+            body = json.dumps({"blob": blob, "ts": ts, "signature": ctx["sign"](record_backup_message(ctx["owner"], blob, ts))}).encode()
+            req = urllib.request.Request(url(ctx["owner"]), data=body, method="POST",
+                                         headers={"content-type": "application/json", "user-agent": "flyai-agent-log"})
+            try:
+                urllib.request.urlopen(req, timeout=30).read()
+            except urllib.error.HTTPError as e:
+                raise RuntimeError(f"fly.ai backup: {e.code}") from None
+
+        def load(self, ctx: dict):
+            req = urllib.request.Request(url(ctx["owner"]), headers={"user-agent": "flyai-agent-log"})
+            try:
+                return json.loads(urllib.request.urlopen(req, timeout=30).read()).get("blob")
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    return None
+                raise RuntimeError(f"fly.ai backup: {e.code}") from None
+    return _FlyaiBackup()
+
+
+def simple_backup(box: dict | None = None):
+    """A backup kept in a dict (tests, or your own storage)."""
+    box = {} if box is None else box
+
+    class _Simple:
+        def save(self, blob, ctx):
+            box[ctx["owner"].lower()] = blob
+
+        def load(self, ctx):
+            return box.get(ctx["owner"].lower())
+    b = _Simple()
+    b.box = box
+    return b
+
+
 class KeyWallet:
     """A wallet from a private key: sends EIP-1559 transactions on its own (needs eth-account)."""
 
@@ -89,6 +179,11 @@ class KeyWallet:
         self.address = self._acct.address
         self._v = Vault(rpc=rpc, chain_id=chain_id)
         self.chain_id = chain_id
+
+    def sign_message(self, text: str) -> str:
+        """EIP-191 personal_sign: 65 bytes r || s || v (v = 27 or 28)."""
+        from eth_account.messages import encode_defunct
+        return "0x" + bytes(self._acct.sign_message(encode_defunct(text=text)).signature).hex()
 
     def sign_transaction(self, t: dict) -> str:
         signed = self._acct.sign_transaction({"type": 2, "chainId": t["chainId"], "nonce": t["nonce"],
@@ -117,13 +212,14 @@ class KeyWallet:
 class Agent:
     def __init__(self, private_key: str | None = None, wallet=None, phrase: str | None = None, log_seed: str | None = None,
                  agent_id: int | None = None, state_dir: str = ".flyai-agent", rpc: str = RPC, vault: str = VAULT,
-                 chain_id: int = CHAIN_ID, server: str = SERVER, relay: str = RELAY):
+                 chain_id: int = CHAIN_ID, server: str = SERVER, relay: str = RELAY, backup=None):
         self.wallet = wallet or (KeyWallet(private_key, rpc, chain_id) if private_key else None)
         if not self.wallet or not getattr(self.wallet, "address", None) or not hasattr(self.wallet, "send_transaction"):
             raise ValueError("give private_key, or a wallet with address and send_transaction")
         self.address = checksum(self.wallet.address)
         self.vault = Vault(rpc=rpc, vault=vault, chain_id=chain_id)
         self.state_dir = Path(state_dir)
+        self.backup = backup
         self.agent_id = None if agent_id in (None, "") else int(agent_id)
         self._phrase = phrase
         self._log_seed = log_seed
@@ -132,10 +228,12 @@ class Agent:
 
     @classmethod
     def from_env(cls, env=None, **extra) -> "Agent":
-        """FLYAI_AGENT_KEY, FLYAI_VAULT_PHRASE, FLYAI_LOG_SEED, FLYAI_AGENT_ID, FLYAI_STATE_DIR, FLYAI_RPC."""
+        """FLYAI_AGENT_KEY, FLYAI_VAULT_PHRASE, FLYAI_LOG_SEED, FLYAI_AGENT_ID, FLYAI_STATE_DIR, FLYAI_RPC, FLYAI_RECORD_BACKUP=flyai."""
         env = os.environ if env is None else env
         if not env.get("FLYAI_AGENT_KEY") and "wallet" not in extra and "private_key" not in extra:
             raise ValueError("set FLYAI_AGENT_KEY to the agent wallet's private key")
+        if env.get("FLYAI_RECORD_BACKUP") == "flyai" and "backup" not in extra:
+            extra["backup"] = flyai_backup()
         kw = dict(private_key=env.get("FLYAI_AGENT_KEY"), phrase=env.get("FLYAI_VAULT_PHRASE"), log_seed=env.get("FLYAI_LOG_SEED"),
                   agent_id=env.get("FLYAI_AGENT_ID"), state_dir=env.get("FLYAI_STATE_DIR", ".flyai-agent"), rpc=env.get("FLYAI_RPC", RPC))
         kw.update(extra)
@@ -388,6 +486,8 @@ class Agent:
             self._write_text("vault-phrase.txt", phrase + "\n")
             self._phrase = phrase
         r = self.send(setup_tx(phrase, self.address, self.vault.vault, self.vault.chain_id))
+        self._set_fresh(0)                         # this device registered key #1: nobody has signed with it
+        self._save_backup(False)
         out = {**r, "address": self.address, "phrase_file": str(self._file("vault-phrase.txt")) if made else None}
         if made:
             out["note"] = "24 new words saved: back them up offline. With this wallet they are the only way to take tokens out."
@@ -414,6 +514,90 @@ class Agent:
     def _slot(self, index: int) -> str:
         return f"{self.vault.vault.lower()}:{self.address.lower()}:{index}"
 
+    # ---- the signing record: what this device knows about the current one-time key ----
+    def _record_id(self) -> str:
+        return f"{self.vault.vault.lower()}:{self.address.lower()}"
+
+    def _fresh(self):
+        return (self._read("record.json", {}).get(self._record_id()) or {}).get("fresh")
+
+    def _set_fresh(self, index: int):
+        r = self._read("record.json", {})
+        r[self._record_id()] = {**(r.get(self._record_id()) or {}), "fresh": int(index), "at": datetime.now(timezone.utc).isoformat()}
+        self._write("record.json", r)
+
+    def _knows_unused(self, index: int, journal: dict) -> bool:
+        if self._fresh() == int(index):
+            return True
+        prev = journal.get(self._slot(int(index) - 1))
+        return bool(prev and (prev.get("done") or prev.get("sent")) and int(index) > 0)
+
+    def export_record(self) -> str:
+        """What this device holds for this vault, sealed with the 24 words (a string you can keep anywhere)."""
+        rid, journal = self._record_id(), self._read("pending.json", {})
+        # only the newest two keys matter (the current one, and the one before it that shows ours moved the vault on)
+        mine = sorted(((k, v) for k, v in journal.items() if k.startswith(rid + ":")), key=lambda kv: -int(kv[0].split(":")[-1]))
+        entries = dict(mine[:2])
+        return seal_record({"v": 1, "vault": self.vault.vault.lower(), "owner": self.address.lower(), "fresh": self._fresh(),
+                            "entries": entries, "at": datetime.now(timezone.utc).isoformat()}, self._need_phrase())
+
+    def import_record(self, blob: str) -> dict:
+        """Bring a sealed record onto this device (from export_record or a backup). Keeps whatever is newest."""
+        r = open_record(blob, self._need_phrase())
+        if r.get("vault") != self.vault.vault.lower() or r.get("owner") != self.address.lower():
+            raise ValueError("that record is for another vault")
+        journal = self._read("pending.json", {})
+        for k, v in (r.get("entries") or {}).items():
+            mine = journal.get(k)
+            if not mine or (not mine.get("done") and v.get("done")) or (not mine.get("sent") and v.get("sent")):
+                journal[k] = v
+            elif mine.get("digest") and v.get("digest") and mine["digest"] != v["digest"]:
+                raise RuntimeError(f"two different calls were signed with key #{int(k.split(':')[-1]) + 1}: don't sign again, start a recovery")
+        self._write("pending.json", journal)
+        if r.get("fresh") is not None and (self._fresh() is None or r["fresh"] > self._fresh()):
+            self._set_fresh(r["fresh"])
+        return {"entries": len(r.get("entries") or {}), "fresh": r.get("fresh"), "at": r.get("at")}
+
+    def restore_record(self) -> dict:
+        """Load the record from `backup` and bring it onto this device."""
+        if not self.backup:
+            raise ValueError("no backup is set (give `backup` to the Agent)")
+        blob = self.backup.load(self._backup_ctx())
+        return {"nothing": True} if not blob else self.import_record(blob)
+
+    def trust_current_key(self) -> dict:
+        """The user's word that no other device signed with the current key and didn't send it. Unblocks signing."""
+        a = self.vault.account(self.address)
+        self._set_fresh(a["index"])
+        self._save_backup(False)
+        return {"index": a["index"]}
+
+    def _backup_ctx(self) -> dict:
+        sign = getattr(self.wallet, "sign_message", None)
+        return {"owner": self.address, "vault": self.vault.vault, "chain_id": self.vault.chain_id, "sign": sign}
+
+    def _save_backup(self, required: bool):
+        if not self.backup:
+            return
+        try:
+            self.backup.save(self.export_record(), self._backup_ctx())
+        except Exception as e:
+            if required:
+                raise RuntimeError(f"couldn't back up the signing record, so the signature never left this device: {e}") from None
+
+    def record_state(self) -> dict:
+        """Can this device sign with the vault's current key? {index, can_sign, why}"""
+        a = self.vault.account(self.address)
+        if a["key"] == _ZERO:
+            return {"index": 0, "can_sign": False, "why": "no vault yet"}
+        journal = self._read("pending.json", {})
+        kept = journal.get(self._slot(a["index"]))
+        if kept and kept.get("key") == a["key"]:
+            return {"index": a["index"], "can_sign": True, "why": "a signed call is waiting: it will be sent again"}
+        if self._knows_unused(a["index"], journal):
+            return {"index": a["index"], "can_sign": True, "why": "this device knows the key is unused"}
+        return {"index": a["index"], "can_sign": False, "why": "no record of this key on this device"}
+
     def _one_time(self, kind: str, ask, prepare) -> dict:
         a = self.vault.account(self.address)
         if a["key"] == _ZERO:
@@ -432,6 +616,8 @@ class Agent:
             raise RuntimeError(f"key #{a['index'] + 1} already signed a different {kept['kind']} ({json.dumps(kept.get('ask'))}). "
                                "Call resend_pending() to finish it first; a one-time key can't sign two different calls.")
         if not kept:
+            if not self._knows_unused(a["index"], journal):
+                raise NoRecordError(a["index"])
             p = prepare()
             kept = {"kind": p["kind"], "owner": p["owner"], "index": str(p["index"]), "key": p["key"], "digest": p["digest"],
                     "deadline": str(p["deadline"]), "nextKey": p["next_key"], "tx": {**p["tx"], "value": str(p["tx"].get("value", 0))}, "ask": ask, "sent": False,
@@ -440,10 +626,13 @@ class Agent:
             self._write("pending.json", journal)          # on disk before any node sees the signature
         journal[slot] = {**kept, "sent": True}
         self._write("pending.json", journal)
+        self._save_backup(True)                        # and backed up before it leaves this device
         r = self.send({**kept["tx"], "value": int(kept["tx"].get("value", 0))})
         after = self._read("pending.json", {})
         after[slot] = {**after.get(slot, {}), "hash": r["hash"], "done": True}
         self._write("pending.json", after)
+        self._set_fresh(a["index"] + 1)               # our signature moved the vault to the next key
+        self._save_backup(False)
         return {**r, "key_index": a["index"], "kind": kept["kind"]}
 
     def withdraw(self, token, amount=None, to: str | None = None) -> dict:
@@ -486,6 +675,12 @@ class Agent:
         return {**s, "new_phrase_file": str(self._file("vault-phrase.next.txt")),
                 "note": "after 30 days call finish_recovery(); then the new phrase is the vault's"}
 
+    def finish_recovery(self) -> dict:
+        """After the delay: the new phrase's key takes over (give the Agent the new phrase from then on)."""
+        r = self.send(finish_recovery_tx(self.vault.vault))
+        self._set_fresh(self.vault.account(self.address)["index"])    # the new phrase has never signed
+        return r
+
     def cancel_recovery(self) -> dict:
         phrase = self._need_phrase()
         return self._one_time("cancelRecovery", None, lambda: self.vault.prepare_cancel_recovery(phrase, self.address))
@@ -501,7 +696,10 @@ class Agent:
                       "recovery": datetime.fromtimestamp(a["recovery_at"], timezone.utc).isoformat() if a["recovery_at"] else None,
                       "balances": {sym: self.format(addr, bal[addr]) for sym, addr in TOKENS.items()},
                       "pending": ({"kind": kept["kind"], "ask": kept.get("ask"), "sent": bool(kept.get("sent")), "hash": kept.get("hash")}
-                                  if kept and kept.get("key") == a["key"] else None)},
+                                  if kept and kept.get("key") == a["key"] else None),
+                      "record": None if a["key"] == _ZERO else ("known" if (kept and kept.get("key") == a["key"])
+                                                                or self._knows_unused(a["index"], self._read("pending.json", {})) else "missing"),
+                      "backup": bool(self.backup)},
             "log": {"agent_id": self.agent_id, "key": bool(self._log_seed)},
         }
 

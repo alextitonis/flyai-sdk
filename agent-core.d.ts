@@ -18,6 +18,7 @@ export declare class KeyWallet implements WalletLike {
   constructor(privateKey: Hex, opts?: { rpc?: string; chainId?: number });
   address: string;
   sendTransaction(tx: { to: string; data?: Hex; value?: bigint; gas?: bigint }): Promise<Hex>;
+  signMessage(text: string): Promise<Hex>;
 }
 
 /** Where the journal, day logs and a made phrase live. */
@@ -27,9 +28,24 @@ export declare function memoryStore(): Store;
 export declare function localStorageStore(prefix?: string): Store;
 export declare const RELAY: string;
 
+/** Where the sealed signing record is copied before any signature leaves this device. */
+export interface RecordBackup { save(blob: string, ctx: BackupContext): Promise<void> | void; load(ctx: BackupContext): Promise<string | null> | string | null }
+export interface BackupContext { owner: string; vault: string; chainId: number; sign: ((text: string) => Promise<Hex>) | null }
+/** keccak256("fly.ai QuantumVault journal v1|" || seed): the AES-256-GCM key of the signing record. */
+export declare function recordKey(phrase: string): Uint8Array;
+export declare function sealRecord(record: unknown, phrase: string): string;
+export declare function openRecord(blob: string, phrase: string): any;
+export declare function signMessage(text: string, privateKey: Hex): Hex;
+export declare function recordBackupMessage(owner: string, blob: string, ts: number): string;
+/** Keep the sealed record on fly.ai's server (only the owner's wallet can replace it). */
+export declare function flyaiBackup(opts?: { server?: string }): RecordBackup;
+export declare function simpleBackup(box?: Record<string, string>): RecordBackup & { box: Record<string, string> };
+/** Thrown when this device can't prove the vault's current one-time key is unused. */
+export declare class NoRecordError extends Error { code: "no-record"; index: number }
+
 export interface AgentOptions {
   privateKey?: Hex; wallet?: WalletLike; phrase?: string; logSeed?: Hex; agentId?: number | string;
-  store: Store; rpc?: string; vault?: string; chainId?: number; server?: string; relay?: string;
+  store: Store; backup?: RecordBackup; rpc?: string; vault?: string; chainId?: number; server?: string; relay?: string;
 }
 export interface SwapQuote { from: string; to: string; amountIn: bigint; amountOut: bigint; amountOutText: string | null; minOut: bigint | null; fees: unknown; quote: unknown; at: number; appFee: { recipient: string; bps: number } | null }
 export interface AgentStatus {
@@ -73,6 +89,14 @@ export declare class Agent {
   cancelRecovery(): Promise<OneTimeSent>;
   status(): Promise<AgentStatus>;
   readonly store: Store;
+  backup: RecordBackup | null;
+  /** This device's signing record for the vault, sealed with the 24 words. */
+  exportRecord(): string;
+  importRecord(blob: string): { entries: number; fresh: number | null; at: string };
+  restoreRecord(): Promise<{ entries: number; fresh: number | null; at: string } | { nothing: true }>;
+  /** The user's word that no other device signed with the current key and didn't send it. */
+  trustCurrentKey(): Promise<{ index: number }>;
+  recordState(): Promise<{ index: number; canSign: boolean; why: string }>;
   recordTrade(t: Omit<Trade, "time"> & { time?: Trade["time"] }): { day: string; line: string; count: number };
   logPublicKey(): Hex;
   submitDay(day?: string): Promise<{ day: string; trades: number; status: string; leaf: string; fee_wei: string }>;

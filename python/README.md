@@ -277,6 +277,25 @@ again. A different withdrawal with the same key is refused until it's done. If a
 the agent refuses to sign again with that key and points you to `startRecovery()`. The JavaScript and Python agents
 share the journal format, so one can finish what the other started.
 
+**Several devices.** The chain can't show whether the vault's current one-time key already signed something on another
+device that was never mined (ERC-8553, "Lost signer state"). So a device signs with a key only if it holds that key's
+signed call (then it sends that same call again), or it knows the key is unused: it set the vault up, or its own last
+signature was mined. A vault restored somewhere else refuses to sign (`NoRecordError`) until it gets the record back.
+The record is sealed with the 24 words (AES-256-GCM) and can be kept anywhere:
+
+| | JavaScript | Python |
+|---|---|---|
+| Back it up automatically, before any signature leaves | `new Agent({ ..., backup: flyaiBackup() })`, or `FLYAI_RECORD_BACKUP=flyai` | `backup=flyai_backup()` |
+| Copy it by hand | `exportRecord()` / `importRecord(blob)` | `export_record()` / `import_record(blob)` |
+| Restore from the backup | `restoreRecord()` | `restore_record()` |
+| Can this device sign? | `recordState()` | `record_state()` |
+| The user's word that no other device signed | `trustCurrentKey()` | `trust_current_key()` |
+
+`flyaiBackup()` keeps only the sealed record on fly.ai's server (it can't read it), and only the vault owner's wallet can
+replace it: each upload is signed. Any other place works too: `backup` is just `{ save(blob), load() }`. If a backup is
+set and fails, the signature never leaves the device. Command line: `flyai-agent-log agent record [--import … |
+--restore | --trust]`.
+
 **The log.** `recordTrade({ symbol, side, qty, usd, price, tx })` adds a line to the day's log, and `submitDay()` signs
 yesterday over the agent's wallet and sends it to the validators. `logPublicKey()` gives the key for the agent's
 ERC-8004 registration file (see [Steps](#steps)).

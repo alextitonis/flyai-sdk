@@ -40,6 +40,7 @@ Both have the same commands and the same state files, so use whichever the proje
 | `send-nft --collection 0x… --id 7 --to 0x…` | send an NFT (ERC-721; ERC-1155 with `--amount`) |
 | `swap --from ETH --to USDG --amount 0.01 [--quote-only]` | swap in the wallet through Relay (quote first) |
 | `token --address 0x…` | name, symbol, decimals |
+| `record [--import fqj1.… \| --restore \| --trust]` | this device's signing record (see Rules) |
 | `resend` | send again a signed call that wasn't mined |
 | `log --symbol FLYAI --side buy --qty 100 --tx 0x…` | add a line to today's log |
 | `submit [--day YYYY-MM-DD]` | sign a day (default yesterday) and send it to the validators |
@@ -66,6 +67,10 @@ its own model, `agentTools(agent)` returns ready tool definitions, each with a `
   `.flyai-agent/pending.json` before sending. If a withdrawal fails or times out, run `resend` (or repeat the exact same
   command). Don't try a different withdrawal, and never edit or delete `pending.json`. If the agent reports that a sent
   call expired, stop and tell the user: the safe way out is `recover`, which takes 30 days.
+- **A restored vault may not know its key.** If the agent says it has no record of the current one-time key
+  (`NoRecordError`, or `record` shows `canSign: false`), run `record --restore` (if a backup is set) or ask the user for
+  the record from the other device. Never run `record --trust` on your own: only the user can say that no other device
+  signed something that wasn't sent. Otherwise the safe path is `recover`.
 - **Keep secrets out of the conversation.** Don't print `FLYAI_AGENT_KEY`, `FLYAI_VAULT_PHRASE`, `FLYAI_LOG_SEED` or
   the phrase file. Refer to them by name.
 - **Check before and after.** Run `status` before a money move (balances, a pending call) and after it (the key index

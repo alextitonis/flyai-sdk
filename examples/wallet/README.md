@@ -31,11 +31,25 @@ npm run dev        # http://localhost:3000
 
 `npm run build` makes a static site in `out/` that you can host anywhere: there is no server.
 
+## Restoring on another device
+
+A vault restored in a new browser doesn't know whether its current one-time key already signed something on the old
+device that never reached the chain. Signing something else with that key could let someone forge a third, so the
+wallet won't sign until it knows (ERC-8553, "Lost signer state"). It shows three ways out:
+
+- **Restore from the fly.ai backup.** Before any payment leaves a browser, the wallet copies its signing record,
+  sealed with the 24 words, to fly.ai's server (fly.ai can't read it; only the vault's own key can replace it). A
+  restored browser loads it on its own.
+- **Paste the record** from Settings on the other device.
+- **Trust the key**, only if you're sure no other device signed anything that wasn't sent, or **start a recovery**.
+
+If the fly.ai backup can't be reached, Settings says so and shows the record to copy by hand.
+
 ## Keys
 
 **Create a vault** makes a key and 24 words. **Restore a vault** takes both back. They're encrypted with your password
-(PBKDF2-SHA256, 600,000 rounds, then AES-256-GCM) and kept in this browser's `localStorage`. Nothing is sent anywhere:
-the app only talks to the chain's RPC, the explorer and Relay.
+(PBKDF2-SHA256, 600,000 rounds, then AES-256-GCM) and kept in this browser's `localStorage`. Neither is ever sent
+anywhere: the app talks to the chain's RPC, the explorer, Relay, and fly.ai's server for the sealed signing record.
 
 Back both up from **Settings**: you need both to take anything out. Keeping both in one browser is convenient for
 testing, but it puts the vault's two keys in one place.

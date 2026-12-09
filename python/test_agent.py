@@ -11,7 +11,7 @@ except ImportError:
     print("skipped: pip install flyai-agent-log[agent] to test the agent")
     sys.exit(0)
 
-from flyai_agent_log.agent import Agent, KeyWallet, agent_tools, checksum
+from flyai_agent_log.agent import Agent, KeyWallet, agent_tools, checksum, open_record, record_backup_message, seal_record
 
 failed = 0
 
@@ -51,6 +51,13 @@ with tempfile.TemporaryDirectory() as d:
           and all(t["input_schema"]["type"] == "object" for t in tools))
     r = a.record_trade("FLYAI", "buy", qty="1", time="2026-12-08T10:00:00Z")
     check("record_trade", r["day"] == "2026-12-08" and r["count"] == 1 and len(r["line"].split("|")) == 8)
+
+R = V["record"]
+check("record: opens the shared vector (sealed by JavaScript)", open_record(R["blob"], R["phrase"]) == R["record"])
+check("record: seal and open again", open_record(seal_record(R["record"], R["phrase"]), R["phrase"]) == R["record"])
+check("record: other words can't open it", raises(lambda: open_record(R["blob"], "zoo " * 23 + "vote")))
+check("record: backup message", record_backup_message(V["cases"][0]["address"], R["blob"], R["ts"]) == R["message"])
+check("record: the message signed as viem signs it", KeyWallet(V["cases"][0]["privateKey"]).sign_message(R["message"]) == R["signature"])
 
 print(f"{failed} FAILED" if failed else "all agent checks passed")
 sys.exit(1 if failed else 0)

@@ -2,7 +2,7 @@
 // the tool definitions. The full flow (setup, deposit, withdraw, crash and resend) runs against a fork of Robinhood
 // Chain: see the "Testing on a fork" part of the README.
 import { readFileSync } from "node:fs";
-import { Agent, addressOf, agentTools, checksum, rlp, signTransaction } from "./agent.js";
+import { Agent, addressOf, agentTools, checksum, openRecord, recordBackupMessage, rlp, sealRecord, signMessage, signTransaction } from "./agent.js";
 
 let failed = 0;
 const check = (name, ok, detail = "") => { console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? `  (${detail})` : ""}`); if (!ok) failed++; };
@@ -34,6 +34,15 @@ check("too many decimals is refused", threw);
 check("format", (await agent.format(agent.token("USDG"), 1_500_000n)) === "1.5");
 const tools = agentTools(agent);
 check("tools", tools.length === 8 && tools.every((t) => t.name && t.description && t.input_schema?.type === "object" && typeof t.run === "function"), tools.map((t) => t.name).join(","));
+
+// the signing record: sealed with the 24 words, opened only with them; the backup message, signed like viem does
+const R = V.record;
+check("record: opens the shared vector", JSON.stringify(openRecord(R.blob, R.phrase)) === JSON.stringify(R.record));
+check("record: seal and open again", JSON.stringify(openRecord(sealRecord(R.record, R.phrase), R.phrase)) === JSON.stringify(R.record));
+threw = false; try { openRecord(R.blob, "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote"); } catch { threw = true; }
+check("record: other words can't open it", threw);
+check("record: backup message", recordBackupMessage(V.cases[0].address, R.blob, R.ts) === R.message);
+check("record: the message signed as viem signs it", signMessage(R.message, V.cases[0].privateKey) === R.signature);
 
 console.log(failed ? `${failed} FAILED` : "all agent checks passed");
 process.exit(failed ? 1 : 0);
