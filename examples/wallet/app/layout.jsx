@@ -1,8 +1,8 @@
 import "./globals.css";
 
 export const metadata = {
-  title: "fly.ai Quantum Vault wallet: Robinhood Chain",
-  description: "A wallet that is a Quantum Vault: everything you hold on Robinhood Chain sits behind your key AND a post-quantum one-time signature. Built on flyai-agent-log.",
+  title: "fly.ai Quantum Account: Robinhood Chain",
+  description: "A post-quantum wallet on Robinhood Chain: your own Quantum Account holds ETH, tokens and NFTs, and every transaction needs your key AND a one-time post-quantum signature. Built on flyai-agent-log.",
 };
 
 export default function RootLayout({ children }) {

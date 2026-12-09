@@ -44,5 +44,15 @@ check("record: other words can't open it", threw);
 check("record: backup message", recordBackupMessage(V.cases[0].address, R.blob, R.ts) === R.message);
 check("record: the message signed as viem signs it", signMessage(R.message, V.cases[0].privateKey) === R.signature);
 
+// Quantum Account encoding (account-vectors.json; QuantumAccount.t.sol checks the same file against Solidity)
+const { accountKey, accountKeyContext, callsHash, executeDigest, executeTx, accountCancelTx } = await import("./account.js");
+const A = JSON.parse(readFileSync(new URL("./account-vectors.json", import.meta.url), "utf8"));
+const ac = A.calls.map((c) => ({ ...c, value: BigInt(c.value) }));
+check("account: key context and keys", accountKeyContext(A.account, 0) === A.ctx0 && accountKey(A.phrase, A.account, 0) === A.key0 && accountKey(A.phrase, A.account, 1) === A.key1);
+check("account: calls hash", callsHash(ac) === A.callsHash);
+check("account: execute digest", executeDigest({ account: A.account, index: 0, key: A.key0, calls: ac, deadline: BigInt(A.deadline), nextKey: A.key1 }) === A.digest);
+check("account: execute and cancel calldata", executeTx(A.account, { calls: ac, deadline: BigInt(A.deadline), sig: A.sig, nextKey: A.key1 }).data === A.executeData
+  && accountCancelTx(A.account, { deadline: BigInt(A.deadline), sig: A.sig, nextKey: A.key1 }).data === A.cancelData);
+
 console.log(failed ? `${failed} FAILED` : "all agent checks passed");
 process.exit(failed ? 1 : 0);

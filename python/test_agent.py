@@ -59,5 +59,15 @@ check("record: other words can't open it", raises(lambda: open_record(R["blob"],
 check("record: backup message", record_backup_message(V["cases"][0]["address"], R["blob"], R["ts"]) == R["message"])
 check("record: the message signed as viem signs it", KeyWallet(V["cases"][0]["privateKey"]).sign_message(R["message"]) == R["signature"])
 
+from flyai_agent_log.account import account_cancel_tx, account_key, account_key_context, calls_hash, execute_digest, execute_tx
+AV = json.loads((Path(__file__).parent.parent / "account-vectors.json").read_text())
+ac = [{"to": c["to"], "value": int(c["value"]), "data": c["data"]} for c in AV["calls"]]
+check("account: key context and keys", account_key_context(AV["account"], 0) == AV["ctx0"] and account_key(AV["phrase"], AV["account"], 0) == AV["key0"]
+      and account_key(AV["phrase"], AV["account"], 1) == AV["key1"])
+check("account: calls hash", calls_hash(ac) == AV["callsHash"])
+check("account: execute digest", execute_digest(AV["account"], 0, AV["key0"], ac, int(AV["deadline"]), AV["key1"]) == AV["digest"])
+check("account: execute and cancel calldata", execute_tx(AV["account"], ac, int(AV["deadline"]), AV["sig"], AV["key1"])["data"] == AV["executeData"]
+      and account_cancel_tx(AV["account"], int(AV["deadline"]), AV["sig"], AV["key1"])["data"] == AV["cancelData"])
+
 print(f"{failed} FAILED" if failed else "all agent checks passed")
 sys.exit(1 if failed else 0)

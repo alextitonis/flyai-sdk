@@ -27,6 +27,13 @@ Both have the same commands and the same state files, so use whichever the proje
    take tokens out (a lost phrase means a 30-day recovery). Make sure `.flyai-agent/` is in `.gitignore`.
 3. `flyai-agent-log agent status` confirms the address, balances and key index.
 
+## Account mode
+
+With `FLYAI_ACCOUNT=1` (or `FLYAI_ACCOUNT_FACTORY=0x…`), the agent uses its own Quantum Account instead of the shared
+vault: a contract that holds ETH, tokens and NFTs directly. `setup` creates it, `deposit` sends funds into it from the
+wallet, and `withdraw`, `pay`, `send-nft` and `swap` run from it, each with one one-time signature. `status` shows the
+account's address: funds and NFTs can be sent there directly, even before `setup`.
+
 ## Commands (JSON out)
 
 | Command | Does |

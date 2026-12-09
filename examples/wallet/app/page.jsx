@@ -1,55 +1,56 @@
 "use client";
-// A Quantum Vault wallet for Robinhood Chain on flyai-agent-log. The vault IS the wallet: balances are what the vault
-// holds, sending pays from the vault (each payment signed with a post-quantum one-time key), converting takes tokens
-// out, swaps them and puts the result back. The browser holds the key and the 24 words, encrypted with your password.
+// A Quantum Account wallet for Robinhood Chain on flyai-agent-log. Your account IS the wallet: a contract of your own at
+// an address known before it exists, holding ETH, any token and NFTs directly. Every transaction from it (a payment,
+// an NFT, a swap) needs this browser's key AND a post-quantum one-time signature from your 24 words, in one go.
 //
-// The vault only credits deposits its owner makes, so the owner's address is where funds arrive ("Receive"): anything
-// that lands there is shown as waiting, and one tap moves it into the vault. That address also pays the gas.
+// The browser's key (the "signer") only signs and pays gas; the account holds everything. Keys and words stay in this
+// browser, encrypted with your password.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Agent, addressOf, flyaiBackup, localStorageStore } from "flyai-agent-log/agent-core";
-import { TOKENS, newPhrase, phraseValid } from "flyai-agent-log/vault";
+import { FACTORY, call } from "flyai-agent-log/account";
+import { TOKENS, Vault, newPhrase, phraseValid } from "flyai-agent-log/vault";
 import { forget, saved, seal, unseal } from "../lib/keystore.js";
-import { activity, addressLink, tokens as explorerTokens, txLink } from "../lib/explorer.js";
+import { activity, addressLink, nfts as explorerNfts, tokens as explorerTokens, txLink } from "../lib/explorer.js";
 
 const DEFAULT_RPC = "https://rpc.mainnet.chain.robinhood.com";
 // fly.ai's server keeps the sealed signing record (sealed with the 24 words before it leaves this browser)
 const MINE = "https://flyai-mine.fly.dev";
+const param = (k) => (typeof window !== "undefined" && new URLSearchParams(location.search).get(k)) || null;
 async function backupAvailable(owner) {
+  if (param("nobackup")) return false;               // tests against a fork: don't write test records to fly.ai
   try {
     const r = await fetch(`${MINE}/api/vault/record/${owner.toLowerCase()}`);
     if (r.ok) return true;
     return r.status === 404 && /no record stored/.test((await r.json()).error || "");
   } catch { return false; }
 }
-const rpcUrl = () => (typeof window !== "undefined" && new URLSearchParams(location.search).get("rpc")) || DEFAULT_RPC;
+const rpcUrl = () => param("rpc") || DEFAULT_RPC;
+const factoryAddr = () => param("factory") || FACTORY;
 const short = (a) => (a ? a.slice(0, 6) + "…" + a.slice(-4) : "");
 const isAddr = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a || "").trim());
 const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const BASE = [
-  { address: TOKENS.FLYAI, symbol: "FLYAI", name: "fly.ai", decimals: 18 },
   { address: TOKENS.ETH, symbol: "ETH", name: "Ether", decimals: 18 },
+  { address: TOKENS.FLYAI, symbol: "FLYAI", name: "fly.ai", decimals: 18 },
   { address: TOKENS.USDG, symbol: "USDG", name: "Global Dollar", decimals: 6 },
   { address: TOKENS.NVDA, symbol: "NVDA", name: "NVIDIA", decimals: 18 },
 ];
-// Gas, from the chain's gas price: a vault withdrawal (67 hash chains checked on chain) is the costliest call, under
-// about 700,000 gas; the wallet offers up to twice the gas price. Keep enough outside the vault for 10 of them
-// (at least 0.0005 ETH), and say "low" below what one needs.
-const WITHDRAW_GAS = 700_000n;
-const gasNeeds = (gasPrice) => {
-  const one = WITHDRAW_GAS * gasPrice * 2n;
-  const reserve = one * 10n > 5n * 10n ** 14n ? one * 10n : 5n * 10n ** 14n;
-  return { one, reserve };
-};
+// Gas: one account transaction checks a one-time signature on chain (~280,000 gas plus its calls); the signer offers
+// up to twice the gas price. Say "low" below what one costs, and suggest a top-up of 20 of them.
+const EXECUTE_GAS = 600_000n;
+const gasNeeds = (gasPrice) => ({ one: EXECUTE_GAS * gasPrice * 2n, topUp: EXECUTE_GAS * gasPrice * 2n * 20n });
 const customKey = (a) => `flyai-wallet:${a.toLowerCase()}:custom-tokens`;
 const fmt = (n, d) => {
   const s = BigInt(n).toString().padStart(d + 1, "0"), w = s.slice(0, s.length - d), f = s.slice(s.length - d).replace(/0+$/, "").slice(0, 6);
   return Number(w).toLocaleString("en-US") + (f ? "." + f : "");
 };
 const plainAmount = (n, d) => fmt(n, d).replace(/,/g, "");
-const errText = (e) => String((e && e.message) || e).replace(/^Error: /, "").slice(0, 300);
+const errText = (e) => (e && e.code === "no-record"
+  ? "This browser has no record of that key yet: another device with your 24 words may have signed with it. Load the signing record from your other device in Settings (or the fly.ai backup restores it on its own)."
+  : String((e && e.message) || e).replace(/^Error: /, "").slice(0, 300));
 
 function makeAgent(secrets) {
-  return new Agent({ privateKey: secrets.privateKey, phrase: secrets.phrase, rpc: rpcUrl(),
+  return new Agent({ privateKey: secrets.privateKey, phrase: secrets.phrase, rpc: rpcUrl(), account: { factory: factoryAddr() },
     store: localStorageStore(`flyai-wallet:${secrets.address.toLowerCase()}:`) });
 }
 
@@ -67,11 +68,13 @@ export default function Page() {
   return (
     <div className="wrap">
       <div className="top">
-        <div className="brand">fly<span>.</span>ai Quantum Vault</div>
+        <div className="brand">fly<span>.</span>ai Quantum Account</div>
         <span className="pill small">Robinhood Chain{rpcUrl() !== DEFAULT_RPC ? " (custom RPC)" : ""}</span>
       </div>
-      {!box ? <Onboard onDone={unlocked} /> : !secrets ? <Unlock address={box.address} onDone={unlocked} /> :
-        <VaultWallet secrets={secrets} onLock={lock} onForget={() => { forget(); lock(); setBox(null); }} />}
+      {!factoryAddr() ? (
+        <div className="card"><h2>Not live yet</h2><p className="dim">Quantum Accounts aren't deployed on Robinhood Chain yet. Open with <span className="mono">?factory=0x…</span> to try one on a test network.</p></div>
+      ) : !box ? <Onboard onDone={unlocked} /> : !secrets ? <Unlock address={box.address} onDone={unlocked} /> :
+        <AccountWallet secrets={secrets} onLock={lock} onForget={() => { forget(); lock(); setBox(null); }} />}
       <p className="dim small" style={{ marginTop: 24 }}>
         Built on <a href="https://github.com/alextitonis/flyai-sdk">flyai-agent-log</a>. Your key and 24 words stay in this
         browser, encrypted with your password. A test app: use small amounts.
@@ -117,13 +120,14 @@ function Onboard({ onDone }) {
         return;
       }
       let k = key.trim();
-      if (!/^(0x)?[0-9a-fA-F]{64}$/.test(k)) throw new Error("the vault's key is 64 hex characters");
+      if (!/^(0x)?[0-9a-fA-F]{64}$/.test(k)) throw new Error("the key is 64 hex characters");
       if (!k.startsWith("0x")) k = "0x" + k;
       const p = words.trim().toLowerCase().split(/\s+/).join(" ");
       if (!phraseValid(p)) throw new Error("that isn't 24 valid words (a word mistyped?)");
       const probe = makeAgent({ address: addressOf(k), privateKey: k, phrase: p });
-      const a = await probe.vault.account(probe.address);
-      if (!/^0x0{64}$/.test(a.key) && !(await probe.vault.phraseMatches(p, probe.address))) throw new Error("these 24 words aren't the ones behind this vault");
+      await probe.ready();
+      const a = await probe.accounts.state(probe.vault.vault);
+      if (a.exists && !(await probe.accounts.phraseMatches(p, probe.address))) throw new Error("these 24 words aren't the ones behind this account");
       await finish(k, p);
     } catch (e) { setErr(errText(e)); setBusy(false); }
   };
@@ -132,12 +136,12 @@ function Onboard({ onDone }) {
     return (
       <div className="card">
         <h2>Your 24 words</h2>
-        <p className="dim">These are the vault's post-quantum key. With them and this browser's key, tokens come out of the vault; without them, nobody can move them, not even someone who breaks the key.</p>
+        <p className="dim">These are your account's post-quantum key. Every transaction needs them AND this browser's key: without them nobody can move anything, not even someone who breaks the key.</p>
         <Words phrase={made.phrase} />
         <div className="msg warn">Write them down, offline. You'll also find them, and the key, in Settings.</div>
         <label className="row" style={{ color: "var(--text)" }}><input type="checkbox" style={{ width: "auto" }} checked={wrote} onChange={(e) => setWrote(e.target.checked)} /> I wrote them down</label>
         <div className="row" style={{ marginTop: 10 }}>
-          <button className="primary" disabled={!wrote || busy} onClick={() => finish(made.privateKey, made.phrase).catch((e) => { setErr(errText(e)); setBusy(false); })}>{busy ? "Encrypting…" : "Create my vault"}</button>
+          <button className="primary" disabled={!wrote || busy} onClick={() => finish(made.privateKey, made.phrase).catch((e) => { setErr(errText(e)); setBusy(false); })}>{busy ? "Encrypting…" : "Create my account"}</button>
         </div>
         {err && <div className="msg err">{err}</div>}
       </div>
@@ -145,20 +149,20 @@ function Onboard({ onDone }) {
   }
   return (
     <div className="card">
-      <h2>A wallet that is a Quantum Vault</h2>
-      <p className="dim">Everything you hold sits in fly.ai's Quantum Vault on Robinhood Chain. Moving it out needs two keys: this browser's key AND a post-quantum one-time signature from 24 words.</p>
+      <h2>A post-quantum wallet</h2>
+      <p className="dim">Your own Quantum Account on Robinhood Chain: it holds ETH, tokens and NFTs, and every transaction from it needs two keys: this browser's key AND a post-quantum one-time signature from 24 words.</p>
       <div className="tabs">
-        <button className={mode === "new" ? "on" : ""} onClick={() => setMode("new")}>Create a vault</button>
-        <button className={mode === "restore" ? "on" : ""} onClick={() => setMode("restore")}>Restore a vault</button>
+        <button className={mode === "new" ? "on" : ""} onClick={() => setMode("new")}>Create an account</button>
+        <button className={mode === "restore" ? "on" : ""} onClick={() => setMode("restore")}>Restore an account</button>
       </div>
       {mode === "restore" && (
         <>
-          <label>The vault's key (its owner wallet's private key)</label>
+          <label>The signer's key (private key)</label>
           <input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="0x…" autoComplete="off" />
           <label>The 24 words</label>
           <textarea value={words} onChange={(e) => setWords(e.target.value)} placeholder="word1 word2 …" />
         </>)}
-      <label>Password (unlocks the vault in this browser)</label>
+      <label>Password (unlocks it in this browser)</label>
       <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="new-password" />
       <label>Password again</label>
       <input type="password" value={pw2} onChange={(e) => setPw2(e.target.value)} autoComplete="new-password" onKeyDown={(e) => e.key === "Enter" && next()} />
@@ -178,7 +182,7 @@ function Unlock({ address, onDone }) {
   };
   return (
     <div className="card">
-      <h2>Unlock your vault</h2>
+      <h2>Unlock</h2>
       <div className="dim mono">{address}</div>
       <label>Password</label>
       <input type="password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} onKeyDown={(e) => e.key === "Enter" && go()} />
@@ -188,52 +192,58 @@ function Unlock({ address, onDone }) {
   );
 }
 
+
 // ---------------------------------------------------------------------------------------------------------------------
 
-function VaultWallet({ secrets, onLock, onForget }) {
+function AccountWallet({ secrets, onLock, onForget }) {
   const agentRef = useRef(null);
   if (!agentRef.current) agentRef.current = makeAgent(secrets);
   const agent = agentRef.current;
-  const [tab, setTab] = useState("vault");
+  const [tab, setTab] = useState("home");
   const [state, setState] = useState(null);
+  const [nftList, setNftList] = useState(null);
   const [note, setNote] = useState(null);
   const [confirm, setConfirm] = useState(null);
   const [progress, setProgress] = useState("");
+  const [backup, setBackup] = useState(null);
 
-  // what the vault holds, what is waiting at the receive address, the gas, the key
   const refresh = useCallback(async () => {
     try {
+      await agent.ready();
+      const at = agent.vault.vault;
       const custom = JSON.parse(localStorage.getItem(customKey(agent.address)) || "[]");
       let listed = [];
-      try { listed = await explorerTokens(agent.address); } catch { /* the base list and custom tokens still work */ }
+      try { listed = await explorerTokens(at); } catch { /* the base list and custom tokens still work */ }
       const all = new Map();
       for (const t of [...BASE, ...listed, ...custom]) if (!all.has(t.address.toLowerCase())) all.set(t.address.toLowerCase(), t);
       const tokens = [...all.values()];
-      const [account, inVault, minFlyai, wallet, gasPriceHex] = await Promise.all([
-        agent.vault.account(agent.address),
-        agent.vault.balances(agent.address, tokens.map((t) => t.address)),
-        agent.vault.minFlyaiForOthers(),
-        Promise.all(tokens.map((t) => agent.balanceOf(t.address).catch(() => 0n))),
+      const [acct, held, signerEth, gasPriceHex] = await Promise.all([
+        agent.accounts.state(at),
+        Promise.all(tokens.map((t) => agent.balanceOf(t.address, at).catch(() => 0n))),
+        agent.ethBalance(),
         agent.rpc.call("eth_gasPrice"),
       ]);
       const need = gasNeeds(BigInt(gasPriceHex));
-      const gas = wallet[tokens.findIndex((t) => t.address === TOKENS.ETH)];
-      const rows = tokens.map((t, i) => {
-        const free = t.address === TOKENS.ETH ? (wallet[i] > need.reserve ? wallet[i] - need.reserve : 0n) : wallet[i];
-        return { ...t, vault: inVault[t.address] ?? 0n, waiting: free };
-      });
-      const flyaiIn = rows.find((r) => r.address === TOKENS.FLYAI).vault;
+      const rows = tokens.map((t, i) => ({ ...t, balance: held[i] }));
+      // what the shared vault still holds for this wallet (from before accounts): offered to move over
+      let oldVault = [];
+      try {
+        const v = new Vault({ rpc: rpcUrl() }), va = await v.account(agent.address);
+        if (!/^0x0{64}$/.test(va.key)) {
+          const vb = await v.balances(agent.address);
+          oldVault = BASE.map((t) => ({ ...t, balance: vb[t.address] ?? 0n })).filter((t) => t.balance > 0n);
+        }
+      } catch { /* no vault */ }
+      const record = acct.exists ? await agent.recordState() : null;
       const journal = JSON.parse(agent.store.read("pending.json") || "{}");
-      const pending = Object.entries(journal).find(([k, v]) => k.endsWith(":" + account.index) && v.key === account.key);
-      const record = await agent.recordState();
-      setState({ setUp: !/^0x0{64}$/.test(account.key), keyIndex: Number(account.index), recovery: account.recoveryAt, gas, rows, record,
-        gasOk: gas >= need.one, gasOne: need.one,
-        gateOpen: flyaiIn >= minFlyai, minFlyai, custom, pending: pending ? pending[1] : null });
+      const pending = acct.exists ? Object.entries(journal).find(([k, v]) => k.startsWith(at.toLowerCase() + ":") && k.endsWith(":" + acct.index) && v.key === acct.key) : null;
+      setState({ at, exists: acct.exists, keyIndex: Number(acct.index), rows, custom, signerEth, gasOk: signerEth >= need.one, gasOne: need.one,
+        gasTopUp: need.topUp, oldVault, record, pending: pending ? pending[1] : null });
     } catch (e) { setState((s) => ({ ...(s || {}), error: errText(e) })); }
   }, [agent]);
   useEffect(() => { refresh(); const t = setInterval(refresh, 20_000); return () => clearInterval(t); }, [refresh]);
-  // the signing record: backed up to fly.ai before any signature leaves; a restored vault brings it back first
-  const [backup, setBackup] = useState(null);   // null = checking, true/false
+  useEffect(() => { agent.ready().then(() => explorerNfts(agent.vault.vault)).then(setNftList).catch(() => setNftList([])); }, [agent]);
+  // the signing record: backed up to fly.ai before any signature leaves; a restored account brings it back first
   useEffect(() => {
     let live = true;
     (async () => {
@@ -257,30 +267,31 @@ function VaultWallet({ secrets, onLock, onForget }) {
       const r = await c.run();
       const hash = r && (r.hash || (r.hashes && r.hashes[r.hashes.length - 1]));
       setNote({ kind: "ok", text: c.title + ": done.", hash });
-    } catch (e) { setNote({ kind: "err", text: errText(e) }); }
+    } catch (e) { setNote({ kind: "err", text: errText(e), hash: e.hash }); }
     setProgress(""); setConfirm(null);
     refresh();
   };
 
-  if (!state) return <div className="card dim">Opening your vault…</div>;
+  if (!state) return <div className="card dim">Opening your account…</div>;
   if (state.error && !state.rows) return <div className="card"><div className="msg err">{state.error}</div><button onClick={refresh}>Try again</button></div>;
 
-  const tabs = [["vault", "Vault"], ["receive", "Receive"], ["send", "Send"], ["swap", "Convert"], ["activity", "Activity"], ["settings", "Settings"]];
+  const tabs = [["home", "Account"], ["receive", "Receive"], ["send", "Send"], ["nfts", "NFTs"], ["swap", "Convert"], ["activity", "Activity"], ["settings", "Settings"]];
   const ctx = { agent, state, ask, setProgress, refresh, backup };
   return (
     <>
-      {!state.setUp ? <Activate {...ctx} /> : (
+      {!state.exists ? <Activate {...ctx} /> : (
         <>
           <div className="tabs">{tabs.map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => { setTab(k); setNote(null); }}>{l}</button>)}</div>
           {note && <div className={"msg " + note.kind} style={{ marginBottom: 14 }}>{note.text} {note.hash && <a href={txLink(note.hash)} target="_blank" rel="noreferrer">View transaction</a>}</div>}
           {state.record && !state.record.canSign && <RecordMissing {...ctx} />}
           {state.pending && (
-            <div className="msg warn" style={{ marginBottom: 14 }}>A signed {state.pending.kind} is waiting{state.pending.sent ? " (sent, not mined)" : ""}. Send it again before anything else: a one-time key never signs two different things.
-              <div style={{ marginTop: 8 }}><button onClick={() => ask("Send the waiting call again", [["Call", state.pending.kind]], () => agent.resendPending())}>Send again</button></div>
+            <div className="msg warn" style={{ marginBottom: 14 }}>A signed transaction is waiting{state.pending.sent ? " (sent, not mined)" : ""}. Send it again before anything else: a one-time key never signs two different things.
+              <div style={{ marginTop: 8 }}><button onClick={() => ask("Send the waiting transaction again", [["Signed with", `key #${state.keyIndex + 1}`]], () => agent.resendPending())}>Send again</button></div>
             </div>)}
-          {tab === "vault" && <Balances {...ctx} onReceive={() => setTab("receive")} />}
+          {tab === "home" && <Home {...ctx} onReceive={() => setTab("receive")} />}
           {tab === "receive" && <Receive {...ctx} />}
           {tab === "send" && <Send {...ctx} />}
+          {tab === "nfts" && <Nfts {...ctx} list={nftList} />}
           {tab === "swap" && <Convert {...ctx} />}
           {tab === "activity" && <Activity agent={agent} />}
           {tab === "settings" && <Settings agent={agent} secrets={secrets} onLock={onLock} onForget={onForget} backup={backup} refresh={refresh} />}
@@ -303,78 +314,82 @@ function VaultWallet({ secrets, onLock, onForget }) {
   );
 }
 
-function AddressCard({ agent, title, children }) {
+function AddressCard({ title, address, children }) {
   return (
     <div className="card">
       <h2>{title}</h2>
       <div className="row between">
-        <div className="mono grow">{agent.address}</div>
-        <button onClick={() => navigator.clipboard.writeText(agent.address)}>Copy</button>
+        <div className="mono grow">{address}</div>
+        <button onClick={() => navigator.clipboard.writeText(address)}>Copy</button>
       </div>
       {children}
     </div>
   );
 }
 
+function GasCard({ agent, state, ask }) {
+  const can = state.exists && state.rows.find((r) => r.address === TOKENS.ETH)?.balance >= state.gasTopUp;
+  return (
+    <div className="card dim small">
+      Gas: the signer <span className="mono">{short(agent.address)}</span> has {fmt(state.signerEth, 18)} ETH to pay for transactions.
+      {!state.gasOk && " That's too low for the next one: send it a little ETH."}
+      {can && state.signerEth < state.gasTopUp && (
+        <div style={{ marginTop: 8 }}><button onClick={() => ask("Top up the signer's gas", [["From", "your account"], ["Amount", `${fmt(state.gasTopUp, 18)} ETH`], ["To", short(agent.address)]],
+          () => agent.execute([call.eth(agent.address, state.gasTopUp)], { label: "gas" }))}>Top up gas from the account</button></div>)}
+    </div>
+  );
+}
+
 function Activate({ agent, state, ask }) {
-  const ready = state.gas > 0n;
+  const ready = state.gasOk;
   return (
     <>
-      <AddressCard agent={agent} title="Activate your vault">
-        <p className="dim">Send a little ETH on Robinhood Chain to this address to pay for gas (0.001 ETH is plenty). Then activate: one transaction registers the first one-time key from your 24 words.</p>
-        <div className="row between"><span className="dim">ETH for gas</span><span>{fmt(state.gas, 18)}</span></div>
+      <AddressCard title="Your Quantum Account" address={state.at}>
+        <p className="dim">This is your account's address. It exists already in all but name: you can send ETH, tokens and NFTs to it now, and they'll be waiting.</p>
       </AddressCard>
-      <div className="row"><button className="primary" disabled={!ready} onClick={() => ask("Activate the vault", [["Key", "#1 of your 24 words"], ["Cost", "gas only"]], () => agent.setupVault())}>
-        {ready ? "Activate the vault" : "Waiting for ETH…"}</button></div>
+      <AddressCard title="1. Add gas to the signer" address={agent.address}>
+        <p className="dim">This browser's key signs and pays the gas. Send it a little ETH on Robinhood Chain (0.001 ETH is plenty for many transactions).</p>
+        <div className="row between"><span className="dim">Signer's ETH</span><span>{fmt(state.signerEth, 18)}</span></div>
+      </AddressCard>
+      <div className="card">
+        <h2>2. Activate</h2>
+        <p className="dim">One transaction creates the account with the first one-time key from your 24 words.</p>
+        <button className="primary" disabled={!ready} onClick={() => ask("Activate the account", [["Account", short(state.at)], ["Key", "#1 of your 24 words"], ["Cost", "gas only"]], () => agent.setupVault())}>
+          {ready ? "Activate my account" : "Waiting for gas…"}</button>
+      </div>
     </>
   );
 }
 
-function Balances({ agent, state, ask, setProgress, onReceive }) {
-  const held = state.rows.filter((r) => r.vault > 0n || BASE.some((b) => b.address === r.address));
-  const waiting = state.rows.filter((r) => r.waiting > 0n);
-  const canProtect = (r) => same(r.address, TOKENS.FLYAI) || state.gateOpen;
-  const protect = (list) => ask(list.length > 1 ? "Move everything into the vault" : `Move ${list[0].symbol} into the vault`,
-    list.map((r) => [r.symbol, fmt(r.waiting, r.decimals)]),
-    async () => {
-      let last = null;
-      for (const r of list) { setProgress(`Moving ${r.symbol}…`); last = await agent.deposit(r.address, r.waiting); }
-      return last;
-    });
-  const ready = waiting.filter(canProtect);
+function Home({ agent, state, ask, onReceive }) {
+  const held = state.rows.filter((r) => r.balance > 0n || BASE.some((b) => b.address === r.address));
   return (
     <>
       <div className="card">
         <div className="row between">
-          <h2 style={{ margin: 0 }}>In your vault</h2>
+          <h2 style={{ margin: 0 }}>Your account</h2>
           <span className="pill small">post-quantum · key #{state.keyIndex + 1}</span>
         </div>
+        <div className="mono dim small" style={{ marginTop: 6 }}>{state.at}</div>
         <div className="list" style={{ marginTop: 10 }}>{held.map((r) => (
           <div key={r.address}>
             <div className="tok">{r.icon ? <img src={r.icon} alt="" /> : <span className="dot" />}<div><div>{r.symbol}</div><div className="dim small">{r.name}</div></div></div>
-            <div>{fmt(r.vault, r.decimals)}</div>
+            <div>{fmt(r.balance, r.decimals)}</div>
           </div>))}
         </div>
-        {!state.gateOpen && <p className="dim small">Only FLYAI can go in until the vault holds {fmt(state.minFlyai, 18)} FLYAI; then ETH and any other token can too.</p>}
+        <p className="dim small">Nothing leaves without your 24 words: every transaction is signed with a one-time post-quantum key. <a href="#" onClick={(e) => { e.preventDefault(); onReceive(); }}>Receive</a></p>
       </div>
-      {waiting.length > 0 ? (
+      {state.oldVault.length > 0 && (
         <div className="card">
-          <h2>Arrived, not protected yet</h2>
-          <div className="list">{waiting.map((r) => (
-            <div key={r.address}>
-              <span>{r.symbol}</span>
-              <div className="row">
-                <span>{fmt(r.waiting, r.decimals)}</span>
-                {canProtect(r) ? <button onClick={() => protect([r])}>Protect</button> : <span className="dim small">needs FLYAI in the vault first</span>}
-              </div>
-            </div>))}
+          <h2>In the old Quantum Vault</h2>
+          <div className="list">{state.oldVault.map((t) => <div key={t.address}><span>{t.symbol}</span><span>{fmt(t.balance, t.decimals)}</span></div>)}</div>
+          <div className="row" style={{ marginTop: 10 }}>
+            <button className="primary" onClick={() => ask("Move it into my account", state.oldVault.map((t) => [t.symbol, fmt(t.balance, t.decimals)]),
+              () => agent.moveFromVault(state.oldVault.map((t) => [t.address, t.balance])))}>Move it into my account</button>
           </div>
-          {ready.length > 1 && <div className="row" style={{ marginTop: 10 }}><button className="primary" onClick={() => protect(ready)}>Protect all</button></div>}
-        </div>
-      ) : (
-        <div className="card dim">Nothing waiting. <a href="#" onClick={(e) => { e.preventDefault(); onReceive(); }}>Receive</a> to add funds.</div>
-      )}
-      <div className="card dim small">Gas: {fmt(state.gas, 18)} ETH outside the vault pays for transactions{!state.gasOk ? ". Too low for a withdrawal: send a little ETH to your address." : "."}</div>
+          <p className="dim small">One vault withdrawal, signed with the vault's next one-time key, straight to your account.</p>
+        </div>)}
+      <GasCard agent={agent} state={state} ask={ask} />
     </>
   );
 }
@@ -395,10 +410,9 @@ function Receive({ agent, state, refresh }) {
   };
   return (
     <>
-      <AddressCard agent={agent} title="Receive">
-        <p className="dim">Send tokens on Robinhood Chain to this address. They show up on the Vault tab, where one tap moves them into the vault.
-          {!state.gateOpen && " Until the vault holds 200,000 FLYAI, only FLYAI can go in."}</p>
-        <p className="dim small">Keep a little ETH here too: it pays the gas. <a href={addressLink(agent.address)} target="_blank" rel="noreferrer">See it on the explorer</a></p>
+      <AddressCard title="Receive" address={state.at}>
+        <p className="dim">Send ETH, any token or NFTs on Robinhood Chain to this address. They're in your account the moment they arrive: protected, nothing else to do.</p>
+        <p className="dim small"><a href={addressLink(state.at)} target="_blank" rel="noreferrer">See it on the explorer</a></p>
       </AddressCard>
       <div className="card">
         <h2>A token isn't showing?</h2>
@@ -409,48 +423,82 @@ function Receive({ agent, state, refresh }) {
   );
 }
 
-function TokenSelect({ rows, value, onChange, show = "vault" }) {
-  return <select value={value} onChange={(e) => onChange(e.target.value)}>{rows.map((t) => <option key={t.address} value={t.address}>{t.symbol}{show ? ` (${fmt(t[show], t.decimals)})` : ""}</option>)}</select>;
+function TokenSelect({ rows, value, onChange, show = true }) {
+  return <select value={value} onChange={(e) => onChange(e.target.value)}>{rows.map((t) => <option key={t.address} value={t.address}>{t.symbol}{show ? ` (${fmt(t.balance, t.decimals)})` : ""}</option>)}</select>;
 }
 
+const blocked = (state) => (!state.gasOk ? "Add a little ETH to the signer for gas first." : !state.record?.canSign ? "This browser doesn't know your current key yet (see above)." : null);
+
 function Send({ agent, state, ask }) {
-  const inVault = state.rows.filter((r) => r.vault > 0n);
-  const [token, setToken] = useState((inVault[0] || BASE[0]).address);
+  const have = state.rows.filter((r) => r.balance > 0n);
+  const [token, setToken] = useState((have[0] || BASE[0]).address);
   const [amount, setAmount] = useState("");
   const [to, setTo] = useState("");
-  if (!inVault.length) return <div className="card dim">The vault is empty: receive something first.</div>;
-  const t = inVault.find((r) => same(r.address, token)) || inVault[0];
+  if (!have.length) return <div className="card dim">The account is empty: receive something first.</div>;
+  const t = have.find((r) => same(r.address, token)) || have[0];
+  const why = blocked(state);
   return (
     <div className="card">
-      <h2>Send from the vault</h2>
-      {!state.gasOk && <div className="msg warn">Add a little ETH to your address for gas first (about {fmt(state.gasOne, 18)} ETH): a vault payment is checked on chain.</div>}
-      <label>Token</label><TokenSelect rows={inVault} value={t.address} onChange={setToken} />
+      <h2>Send</h2>
+      {why && <div className="msg warn">{why}</div>}
+      <label>Token</label><TokenSelect rows={have} value={t.address} onChange={setToken} />
       <label>Amount</label>
       <div className="row"><input className="grow" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.0" />
-        <button onClick={() => setAmount(plainAmount(t.vault, t.decimals))}>Max</button></div>
+        <button onClick={() => setAmount(plainAmount(t.balance, t.decimals))}>Max</button></div>
       <label>To address</label><input value={to} onChange={(e) => setTo(e.target.value)} placeholder="0x…" />
       <div className="row" style={{ marginTop: 14 }}>
-        <button className="primary" disabled={!amount || !isAddr(to) || !state.gasOk || !state.record?.canSign} onClick={() => ask("Send", [["Amount", `${amount} ${t.symbol}`], ["To", to.trim()], ["Signed with", `one-time key #${state.keyIndex + 1}`]],
+        <button className="primary" disabled={!amount || !isAddr(to) || !!why} onClick={() => ask("Send", [["Amount", `${amount} ${t.symbol}`], ["To", to.trim()], ["Signed with", `one-time key #${state.keyIndex + 1}`]],
           () => agent.pay(t.address, amount, to.trim()))}>Review</button>
       </div>
-      <p className="dim small">Paid straight from the vault: your key sends it, and a post-quantum one-time signature authorizes it.</p>
     </div>
   );
 }
 
-function Convert({ agent, state, ask, setProgress }) {
-  const inVault = state.rows.filter((r) => r.vault > 0n);
-  const [from, setFrom] = useState((inVault[0] || BASE[0]).address);
+function Nfts({ agent, state, ask, list }) {
+  const [pick, setPick] = useState(null);
+  const [to, setTo] = useState("");
+  const [amount, setAmount] = useState("1");
+  const why = blocked(state);
+  if (!list) return <div className="card dim">Loading…</div>;
+  if (!list.length) return <div className="card dim">No NFTs in your account yet. Send them to your account's address (Receive).</div>;
+  return (
+    <div className="card">
+      <h2>NFTs</h2>
+      <div className="grid">{list.map((n) => (
+        <div key={n.collection + n.id} className="nft" onClick={() => { setPick(n); setTo(""); setAmount("1"); }}>
+          {n.image ? <img src={n.image} alt="" loading="lazy" /> : <div className="ph" />}
+          <div>{n.title || `${n.name} #${n.id}`}<div className="dim small">{n.standard}{n.standard === "ERC-1155" ? ` · ${n.amount}` : ""}</div></div>
+        </div>))}
+      </div>
+      {pick && (
+        <div style={{ marginTop: 16 }}>
+          <h2>Send {pick.title || `${pick.name} #${pick.id}`}</h2>
+          {why && <div className="msg warn">{why}</div>}
+          <label>To address</label><input value={to} onChange={(e) => setTo(e.target.value)} placeholder="0x…" />
+          {pick.standard === "ERC-1155" && (<><label>Amount</label><input value={amount} onChange={(e) => setAmount(e.target.value)} /></>)}
+          <div className="row" style={{ marginTop: 12 }}>
+            <button className="primary" disabled={!isAddr(to) || !!why} onClick={() => ask("Send NFT", [["NFT", `${pick.name} #${pick.id}`], ["To", to.trim()], ["Signed with", `one-time key #${state.keyIndex + 1}`]],
+              () => agent.sendNft(pick.collection, pick.id, to.trim(), BigInt(amount || "1")))}>Review</button>
+            <button onClick={() => setPick(null)}>Close</button>
+          </div>
+        </div>)}
+    </div>
+  );
+}
+
+function Convert({ agent, state, ask }) {
+  const have = state.rows.filter((r) => r.balance > 0n);
+  const [from, setFrom] = useState((have[0] || BASE[0]).address);
   const [to, setTo] = useState(TOKENS.USDG);
   const [amount, setAmount] = useState("");
   const [quote, setQuote] = useState(null);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => { setQuote(null); }, [from, to, amount]);
-  if (!inVault.length) return <div className="card dim">The vault is empty: receive something first.</div>;
-  const f = inVault.find((r) => same(r.address, from)) || inVault[0];
+  if (!have.length) return <div className="card dim">The account is empty: receive something first.</div>;
+  const f = have.find((r) => same(r.address, from)) || have[0];
   const sym = (a) => (state.rows.find((r) => same(r.address, a)) || { symbol: short(a) }).symbol;
-  const backIn = same(to, TOKENS.FLYAI) || state.gateOpen;
+  const why = blocked(state);
   const getQuote = async () => {
     setErr(""); setBusy(true);
     try {
@@ -459,42 +507,23 @@ function Convert({ agent, state, ask, setProgress }) {
     } catch (e) { setErr(errText(e)); }
     setBusy(false);
   };
-  // out of the vault, swap, back in: one confirm, three steps
-  const run = async () => {
-    setProgress("1/3 Taking it out of the vault…");
-    await agent.withdraw(f.address, amount);
-    setProgress("2/3 Swapping…");
-    const before = await agent.balanceOf(to);
-    let s;
-    try { s = await agent.swap(f.address, to, amount, { quoted: quote }); } catch (e) {
-      // the swap didn't happen: what left the vault goes straight back in (it uses no one-time key)
-      setProgress("The swap failed: putting it back in the vault…");
-      await agent.deposit(f.address, amount);
-      throw new Error(`${errText(e)} Your ${f.symbol} is back in the vault.`);
-    }
-    const got = (await agent.balanceOf(to)) - before;
-    if (!backIn || got <= 0n) return s;
-    setProgress("3/3 Putting it back in the vault…");
-    await agent.deposit(to, got);
-    return s;
-  };
   return (
     <div className="card">
-      <h2>Convert inside the vault</h2>
-      {!state.gasOk && <div className="msg warn">Add a little ETH to your address for gas first (about {fmt(state.gasOne, 18)} ETH).</div>}
-      <label>From</label><TokenSelect rows={inVault} value={f.address} onChange={setFrom} />
+      <h2>Convert</h2>
+      {why && <div className="msg warn">{why}</div>}
+      <label>From</label><TokenSelect rows={have} value={f.address} onChange={setFrom} />
       <label>Amount</label>
       <div className="row"><input className="grow" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.0" />
-        <button onClick={() => setAmount(plainAmount(f.vault, f.decimals))}>Max</button></div>
-      <label>To</label><TokenSelect rows={state.rows} value={to} onChange={setTo} show={null} />
+        <button onClick={() => setAmount(plainAmount(f.balance, f.decimals))}>Max</button></div>
+      <label>To</label><TokenSelect rows={state.rows} value={to} onChange={setTo} show={false} />
       <div className="row" style={{ marginTop: 14 }}>
         <button disabled={!amount || busy} onClick={getQuote}>{busy ? "Quoting…" : "Get a quote"}</button>
-        {quote && <button className="primary" disabled={!state.gasOk || !state.record?.canSign} onClick={() => ask("Convert", [["Pay", `${amount} ${f.symbol}`], ["Get about", `${quote.amountOutText} ${sym(to)}`], ["Steps", backIn ? "out of the vault, swap, back in" : "out of the vault, swap"], ["Signed with", `one-time key #${state.keyIndex + 1}`]],
-          run, backIn ? null : `The vault takes ${sym(to)} only once it holds 200,000 FLYAI, so it will wait on the Vault tab, not protected.`)}>Review</button>}
+        {quote && <button className="primary" disabled={!!why} onClick={() => ask("Convert", [["Pay", `${amount} ${f.symbol}`], ["Get about", `${quote.amountOutText} ${sym(to)}`], ["Route", "Relay, in one transaction"], ["Signed with", `one-time key #${state.keyIndex + 1}`]],
+          () => agent.swap(f.address, to, amount, { quoted: quote }))}>Review</button>}
       </div>
       {quote && <div className="msg ok">You get about {quote.amountOutText} {sym(to)}.</div>}
       {err && <div className="msg err">{err}</div>}
-      <p className="dim small">The tokens leave the vault (one one-time key), are swapped through Relay with every transaction checked first, and the result goes straight back in.</p>
+      <p className="dim small">The whole swap runs from your account in one transaction (approve and swap together), checked first: only Relay's contracts, and only what you pay approved. If it fails, nothing moves; that one-time key is used up.</p>
     </div>
   );
 }
@@ -502,7 +531,7 @@ function Convert({ agent, state, ask, setProgress }) {
 function Activity({ agent }) {
   const [list, setList] = useState(null);
   const [err, setErr] = useState("");
-  useEffect(() => { activity(agent.address).then(setList).catch((e) => setErr(errText(e))); }, [agent]);
+  useEffect(() => { agent.ready().then(() => activity(agent.vault.vault)).then(setList).catch((e) => setErr(errText(e))); }, [agent]);
   return (
     <div className="card">
       <h2>Activity</h2>
@@ -513,7 +542,7 @@ function Activity({ agent }) {
             <a href={txLink(t.hash)} target="_blank" rel="noreferrer" className="small">{short(t.hash)}</a>
           </div>))}
         </div>)}
-      <p className="dim small"><a href={addressLink(agent.address)} target="_blank" rel="noreferrer">All of it on the explorer</a></p>
+      <p className="dim small"><a href={addressLink(agent.vault.vault)} target="_blank" rel="noreferrer">All of it on the explorer</a></p>
     </div>
   );
 }
@@ -537,7 +566,7 @@ function RecordMissing({ agent, state, ask, refresh, backup }) {
       <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="fqj1.…" />
       <div className="row" style={{ marginTop: 8 }}><button disabled={!text.trim()} onClick={() => load(async () => agent.importRecord(text.trim()))}>Load it</button></div>
       <label className="row" style={{ color: "var(--text)", marginTop: 14 }}><input type="checkbox" style={{ width: "auto" }} checked={sure} onChange={(e) => setSure(e.target.checked)} />
-        I'm sure no other device signed anything with this vault that wasn't sent</label>
+        I'm sure no other device signed anything with this account that wasn't sent</label>
       <div className="row" style={{ marginTop: 8 }}>
         <button disabled={!sure} onClick={() => load(() => agent.trustCurrentKey())}>Trust key #{state.keyIndex + 1}</button>
         <button className="danger" onClick={() => ask("Start a recovery", [["New key", "a new set of 24 words"], ["Takes effect", "after 30 days"]],
@@ -560,12 +589,14 @@ function Settings({ agent, secrets, onLock, onForget, backup, refresh }) {
   const [err, setErr] = useState("");
   const [sure, setSure] = useState(false);
   const [recordText, setRecordText] = useState("");
+  const [loadText, setLoadText] = useState("");
+  const [loaded, setLoaded] = useState("");
   const reveal = async () => { setErr(""); try { setShown(await unseal(pw)); setPw(""); } catch (e) { setErr(errText(e)); } };
   return (
     <>
       <div className="card">
         <h2>Back up</h2>
-        <p className="dim small">Enter your password to see the vault's key and 24 words. Keep both: you need both to take tokens out. Anyone who sees both can take everything.</p>
+        <p className="dim small">Enter your password to see the signer's key and the 24 words. Keep both: every transaction needs both. Anyone who sees both can take everything.</p>
         {!shown ? (
           <div className="row"><input className="grow" type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="password" /><button onClick={reveal}>Show</button></div>
         ) : (
@@ -589,15 +620,21 @@ function Settings({ agent, secrets, onLock, onForget, backup, refresh }) {
               <button onClick={() => setRecordText("")}>Hide</button>
             </div>
           </>)}
+        {loaded && <div className="msg ok">{loaded}</div>}
+        <label>Load a record from another device (it's merged with this one)</label>
+        <textarea value={loadText} onChange={(e) => setLoadText(e.target.value)} placeholder="fqj1.…" />
+        <div className="row" style={{ marginTop: 8 }}>
+          <button disabled={!loadText.trim()} onClick={async () => { setErr(""); try { await agent.ready(); const r = agent.importRecord(loadText.trim()); setLoadText(""); setLoaded("Loaded: this browser now knows what the other device signed."); refresh(); } catch (e) { setErr(errText(e)); } }}>Load it</button>
+        </div>
       </div>
       <div className="card">
         <h2>This browser</h2>
         <div className="row">
           <button onClick={onLock}>Lock</button>
-          {!sure ? <button className="danger" onClick={() => setSure(true)}>Remove the vault from this browser</button> :
+          {!sure ? <button className="danger" onClick={() => setSure(true)}>Remove it from this browser</button> :
             <button className="danger" onClick={onForget}>Yes, remove it (I have the key and words backed up)</button>}
         </div>
-        <p className="dim small">Your address: <span className="mono">{agent.address}</span>. RPC: {agent.rpc.url}. Open with <span className="mono">?rpc=…</span> to use another one (a local fork, say).</p>
+        <p className="dim small">Account: <span className="mono">{agent.vault.vault}</span>. Signer: <span className="mono">{agent.address}</span>. RPC: {agent.rpc.url}. Open with <span className="mono">?rpc=…</span> to use another one (a local fork, say).</p>
       </div>
     </>
   );

@@ -18,6 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent as CoreAgent, flyaiBackup } from "./agent-core.js";
+import { FACTORY } from "./account.js";
 import { RPC } from "./vault.js";
 
 export * from "./agent-core.js";
@@ -38,11 +39,12 @@ export class Agent extends CoreAgent {
     super({ ...o, store: store ?? fileStore(stateDir) });
     this.stateDir = stateDir;
   }
-  /** FLYAI_AGENT_KEY, FLYAI_VAULT_PHRASE, FLYAI_LOG_SEED, FLYAI_AGENT_ID, FLYAI_STATE_DIR, FLYAI_RPC, FLYAI_RECORD_BACKUP=flyai. */
+  /** FLYAI_AGENT_KEY, FLYAI_VAULT_PHRASE, FLYAI_LOG_SEED, FLYAI_AGENT_ID, FLYAI_STATE_DIR, FLYAI_RPC, FLYAI_RECORD_BACKUP=flyai, FLYAI_ACCOUNT=1 or FLYAI_ACCOUNT_FACTORY (account mode). */
   static fromEnv(env = process.env, extra = {}) {
     if (!env.FLYAI_AGENT_KEY && !extra.wallet && !extra.privateKey) throw new Error("set FLYAI_AGENT_KEY to the agent wallet's private key");
     return new Agent({ privateKey: env.FLYAI_AGENT_KEY, phrase: env.FLYAI_VAULT_PHRASE, logSeed: env.FLYAI_LOG_SEED,
       agentId: env.FLYAI_AGENT_ID, stateDir: env.FLYAI_STATE_DIR ?? ".flyai-agent", rpc: env.FLYAI_RPC ?? RPC,
-      ...(env.FLYAI_RECORD_BACKUP === "flyai" ? { backup: flyaiBackup() } : {}), ...extra });
+      ...(env.FLYAI_RECORD_BACKUP === "flyai" ? { backup: flyaiBackup() } : {}),
+      ...(env.FLYAI_ACCOUNT_FACTORY || (env.FLYAI_ACCOUNT === "1" && FACTORY) ? { account: { factory: env.FLYAI_ACCOUNT_FACTORY || FACTORY } } : {}), ...extra });
   }
 }

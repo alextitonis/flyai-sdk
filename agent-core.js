@@ -24,6 +24,7 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 import { gcm } from "@noble/ciphers/aes.js";
 import { CHAIN_ID, RPC, TOKENS, VAULT, Vault, approveTx, depositEthTx, depositTx, finishRecoveryTx, newPhrase, phraseValid, seedOf, setupTx } from "./vault.js";
 import { Client, SERVER, generateKey, signDay, tradeLine } from "./index.js";
+import { Accounts, call as acall, finishAccountRecoveryTx } from "./account.js";
 
 const ZERO_KEY = /^0x0{64}$/;
 const hex = (b) => "0x" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -177,6 +178,43 @@ export function localStorageStore(prefix = "flyai-agent:") {
     where: (name) => `localStorage ${prefix}${name}` };
 }
 
+// ---- account mode: a Quantum Account behind the same interface the Agent uses for the vault ----
+
+const EXECUTION_FAILED = hex(keccak_256(new TextEncoder().encode("ExecutionFailed(uint64,bytes32,bytes)")));
+const SIGNED_TOO_LATE = hex(keccak_256(new TextEncoder().encode("SignedTooLate(uint64,uint64)")));
+/** The reason inside ExecutionFailed(index, callsHash, bytes reason): CallFailed(i, inner) -> the inner Error(string) if any. */
+function revertText(data) {
+  try {
+    const h = String(data).slice(2), off = Number(BigInt("0x" + h.slice(64, 128))) * 2, len = Number(BigInt("0x" + h.slice(off, off + 64)));
+    let r = h.slice(off + 64, off + 64 + len * 2);
+    if (r.startsWith("a51d2e75" /* CallFailed(uint256,bytes) */.slice(0, 8)) || r.length > 8) {
+      const callIndex = r.length >= 72 ? Number(BigInt("0x" + r.slice(8, 72))) : null;
+      const s = r.indexOf("08c379a0");                         // Error(string) somewhere inside
+      if (s >= 0) { const t = r.slice(s + 8); const l = Number(BigInt("0x" + t.slice(64, 128))); return `call ${callIndex ?? "?"}: ` + new TextDecoder().decode(unhex(t.slice(128, 128 + l * 2))); }
+      return `call ${callIndex ?? "?"} reverted`;
+    }
+    return "reverted";
+  } catch { return "reverted"; }
+}
+
+class AccountBackend {
+  constructor(accounts, owner, rpc) { Object.assign(this, { accounts, owner, rpc, chainId: accounts.chainId, vault: null, kind: "account" }); }
+  async ready() { if (!this.vault) this.vault = checksum(await this.accounts.accountOf(this.owner)); return this.vault; }
+  async account() { await this.ready(); return this.accounts.state(this.vault); }
+  now() { return this.accounts.now(); }
+  async balances(_owner, tokens = Object.values(TOKENS)) {
+    await this.ready();
+    const out = {};
+    for (const t of tokens) out[t] = t === TOKENS.ETH ? BigInt(await this.rpc.call("eth_getBalance", [this.vault, "latest"]))
+      : BigInt((await this.rpc.call("eth_call", [{ to: t, data: "0x70a08231" + this.vault.slice(2).toLowerCase().padStart(64, "0") }, "latest"])) || "0x0");
+    return out;
+  }
+  async minFlyaiForOthers() { return 0n; }
+  phraseMatches(phrase, owner) { return this.accounts.phraseMatches(phrase, owner); }
+  prepareCancelRecovery(a) { return this.accounts.prepareCancelRecovery(a); }
+  prepareRecovery(a) { return this.accounts.prepareRecovery(a); }
+}
+
 // ---- the agent ----
 
 const DECIMALS = { [TOKENS.ETH]: 18, [TOKENS.FLYAI.toLowerCase()]: 18, [TOKENS.USDG.toLowerCase()]: 6, [TOKENS.NVDA.toLowerCase()]: 18 };
@@ -192,12 +230,18 @@ export class Agent {
    *                      { save(blob), load() } (e.g. flyaiBackup(agent), or your own). Optional, but without it a
    *                      vault restored on another device can't sign until the record is brought over.
    */
-  constructor({ privateKey, wallet, phrase, logSeed, agentId, store, backup, rpc = RPC, vault = VAULT, chainId = CHAIN_ID, server = SERVER, relay = RELAY } = {}) {
+  constructor({ privateKey, wallet, phrase, logSeed, agentId, store, backup, account, rpc = RPC, vault = VAULT, chainId = CHAIN_ID, server = SERVER, relay = RELAY } = {}) {
     this.wallet = wallet ?? (privateKey ? new KeyWallet(privateKey, { rpc, chainId }) : null);
     if (!this.wallet?.address || typeof this.wallet.sendTransaction !== "function") throw new Error("give privateKey, or a wallet with address and sendTransaction");
     this.address = checksum(this.wallet.address);
-    this.vault = new Vault({ rpc, vault, chainId });
     this.rpc = new Rpc(rpc);
+    this.#opts = { rpc, vault, chainId, server, relay };
+    // account mode (`account: { factory }`): the agent's assets live in its own Quantum Account, not the shared vault
+    this.mode = account ? "account" : "vault";
+    if (account) {
+      this.accounts = new Accounts({ rpc, chainId, factory: account.factory ?? account });
+      this.vault = new AccountBackend(this.accounts, this.address, this.rpc);
+    } else this.vault = new Vault({ rpc, vault, chainId });
     if (!store || typeof store.read !== "function" || typeof store.write !== "function") throw new Error("give a store with read(name) and write(name, text)");
     this.store = store;
     this.backup = backup ?? null;
@@ -207,7 +251,11 @@ export class Agent {
     this.#logSeed = logSeed ?? null;
     this.client = new Client(server);
   }
-  #phrase; #logSeed;
+  #phrase; #logSeed; #opts;
+  /** Account mode: resolves the account's address (known before it exists). Call it before exportRecord/importRecord. */
+  async ready() { if (this.mode === "account") await this.vault.ready(); return this; }
+  /** Where the agent's protected assets are: its Quantum Account (account mode) or the shared vault. */
+  get holder() { return this.mode === "account" ? this.vault.vault : this.vault.vault; }
 
   // ---- state ----
   #where(name) { return this.store.where ? this.store.where(name) : name; }
@@ -307,6 +355,18 @@ export class Agent {
   async sendNft(collection, id, to, amount = 1n) {
     if (!isAddr(collection) || !isAddr(to)) throw new Error("collection and to are addresses");
     const tokenId = BigInt(id), n = BigInt(amount);
+    if (this.mode === "account") {                                   // from the account, signed with a one-time key
+      await this.ready();
+      const from = this.vault.vault;
+      if (await this.isErc1155(collection)) {
+        const have = BigInt(await this.#ethCall(collection, "0x00fdd58e" + word(from) + word(tokenId)));
+        if (have < n) throw new Error(`the account holds ${have} of id ${tokenId}`);
+        return { ...(await this.execute([acall.erc1155Send(collection, from, to, tokenId, n)], { label: "nft" })), standard: "ERC-1155", collection, id: tokenId, amount: n, to };
+      }
+      const owner = "0x" + (await this.#ethCall(collection, "0x6352211e" + word(tokenId))).slice(-40);
+      if (owner.toLowerCase() !== from.toLowerCase()) throw new Error(`the account doesn't own #${tokenId} of ${collection}`);
+      return { ...(await this.execute([acall.erc721Send(collection, from, to, tokenId)], { label: "nft" })), standard: "ERC-721", collection, id: tokenId, to };
+    }
     if (await this.isErc1155(collection)) {
       const have = BigInt(await this.#ethCall(collection, "0x00fdd58e" + word(this.address) + word(tokenId)));
       if (have < n) throw new Error(`the wallet holds ${have} of id ${tokenId}`);
@@ -325,8 +385,9 @@ export class Agent {
    */
   async quoteSwap(from, to, amount, { appFee } = {}) {
     const tin = this.token(from), tout = this.token(to), n = await this.units(tin, amount);
+    const who = this.mode === "account" ? await this.ready().then(() => this.vault.vault) : this.address;   // who pays and gets
     const r = await fetch(this.relay + "/quote", { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ user: this.address, recipient: this.address, originChainId: this.vault.chainId, destinationChainId: this.vault.chainId,
+      body: JSON.stringify({ user: who, recipient: who, originChainId: this.vault.chainId, destinationChainId: this.vault.chainId,
         originCurrency: tin, destinationCurrency: tout, amount: n.toString(), tradeType: "EXACT_INPUT",
         ...(appFee ? { appFees: [{ recipient: appFee.recipient, fee: String(appFee.bps) }] } : {}) }) });
     const q = await r.json();
@@ -350,6 +411,10 @@ export class Agent {
       q = fresh;
     }
     const txs = await this.#checkRelay(q);
+    if (this.mode === "account") {                                   // the whole route in one signed execute
+      const r = await this.execute(txs.map((t) => ({ to: t.to, value: t.value, data: t.data })), { label: "swap" });
+      return { hashes: [r.hash], keyIndex: r.keyIndex, from: q.from, to: q.to, amountIn: q.amountIn, amountOut: q.amountOut, amountOutText: q.amountOutText };
+    }
     const hashes = [];
     for (const tx of txs) {
       try { hashes.push((await this.send(tx)).hash); } catch (e) {
@@ -398,6 +463,7 @@ export class Agent {
   // ---- vault ----
   /** Set the vault up once. Makes and saves a 24-word phrase if there is none. Safe to call again. */
   async setupVault() {
+    if (this.mode === "account") return this.#setupAccount();
     const a = await this.vault.account(this.address);
     let phrase = this.#phraseOrNull(), made = false;
     if (!ZERO_KEY.test(a.key)) {
@@ -417,8 +483,58 @@ export class Agent {
       note: made ? "24 new words saved: back them up offline. With this wallet they are the only way to take tokens out." : undefined };
   }
 
+  async #setupAccount() {
+    await this.ready();
+    const at = this.vault.vault, s = await this.accounts.state(at);
+    let phrase = this.#phraseOrNull(), made = false;
+    if (s.exists) {
+      if (s.owner.toLowerCase() !== this.address.toLowerCase()) throw new Error("this account belongs to another wallet");
+      if (!phrase) throw new Error("this wallet's Quantum Account exists, but no phrase is here: set FLYAI_VAULT_PHRASE or put it in vault-phrase.txt");
+      if (!(await this.accounts.phraseMatches(phrase, this.address))) throw new Error("this phrase isn't the one behind this account");
+      return { already: true, address: this.address, account: at };
+    }
+    if (!phrase) {
+      phrase = newPhrase(); made = true;
+      this.store.write("vault-phrase.txt", phrase + "\n");
+      this.#phrase = phrase;
+    }
+    const r = await this.send((await this.accounts.createTx(phrase, this.address)).tx);
+    this.#setFresh(0);
+    await this.#saveBackup(false);
+    return { ...r, address: this.address, account: at, phraseFile: made ? this.#where("vault-phrase.txt") : null,
+      note: made ? "24 new words saved: back them up offline. With this wallet they are the only way to move what the account holds." : undefined };
+  }
+  /** Account mode: run any calls from the account, signed with the next one-time key. `calls`: [{ to, value, data }] */
+  async execute(calls, { label } = {}) {
+    if (this.mode !== "account") throw new Error("execute is for account mode (give `account: { factory }`)");
+    const norm = calls.map((c) => ({ to: checksum(c.to), value: BigInt(c.value ?? 0n), data: String(c.data ?? "0x").toLowerCase() }));
+    const ask = { kind: "execute", ask: { label: label ?? null, calls: norm.map((c) => ({ to: c.to.toLowerCase(), value: c.value, data: c.data })) } };
+    const phrase = this.#needPhrase();
+    const r = await this.#oneTime(ask, () => this.accounts.prepareExecute({ phrase, owner: this.address, calls: norm }));
+    // the account burns the key even when the calls fail (see QuantumAccount.sol): read what it says happened
+    const receipt = await this.rpc.call("eth_getTransactionReceipt", [r.hash]);
+    const mine = (receipt?.logs ?? []).filter((l) => l.address.toLowerCase() === this.vault.vault.toLowerCase());
+    if (mine.some((l) => l.topics[0] === EXECUTION_FAILED)) {
+      const l = mine.find((x) => x.topics[0] === EXECUTION_FAILED);
+      const e = new Error(`the calls didn't run (one-time key #${r.keyIndex + 1} was used; sign again with the next one): ${revertText(l.data)}`);
+      e.hash = r.hash; e.code = "calls-failed"; throw e;
+    }
+    if (mine.some((l) => l.topics[0] === SIGNED_TOO_LATE)) {
+      const e = new Error(`it arrived after its deadline, so nothing ran (one-time key #${r.keyIndex + 1} was used)`);
+      e.hash = r.hash; e.code = "too-late"; throw e;
+    }
+    return r;
+  }
+  /** Account mode: send what the shared vault holds into the account (one vault withdrawal to the account's address). */
+  async moveFromVault(token, amount) {
+    await this.ready();
+    const legacy = new Agent({ wallet: this.wallet, phrase: this.#needPhrase(), store: this.store, backup: this.backup, ...this.#opts });
+    return legacy.withdraw(token, amount, this.vault.vault);
+  }
+
   /** Deposit `amount` of `token` (approves first when needed). Tokens other than FLYAI need 200,000 FLYAI in the vault. */
   async deposit(token, amount) {
+    if (this.mode === "account") { await this.ready(); return this.transfer(token, amount, this.vault.vault); }
     const t = this.token(token), n = await this.units(t, amount);
     const a = await this.vault.account(this.address);
     if (ZERO_KEY.test(a.key)) throw new Error("no vault yet: run setupVault() first");
@@ -435,7 +551,10 @@ export class Agent {
   }
 
   #slot(index) { return `${this.vault.vault.toLowerCase()}:${this.address.toLowerCase()}:${index}`; }
-  #recordId() { return `${this.vault.vault.toLowerCase()}:${this.address.toLowerCase()}`; }
+  #recordId() {
+    if (!this.vault.vault) throw new Error("call `await agent.ready()` first (account mode)");
+    return `${this.vault.vault.toLowerCase()}:${this.address.toLowerCase()}`;
+  }
 
   // ---- the signing record: what this device knows about the current one-time key ----
   // The chain can't show whether a key has signed something that was never mined. So this device signs at index i only
@@ -454,17 +573,25 @@ export class Agent {
   }
   /** What this device holds for this vault, sealed with the 24 words (a string you can keep anywhere). */
   exportRecord() {
-    const id = this.#recordId(), journal = this.#read("pending.json", {});
-    // only the newest two keys matter (the current one, and the one before it that shows ours moved the vault on)
-    const mine = Object.entries(journal).filter(([k]) => k.startsWith(id + ":")).sort((x, y) => Number(y[0].split(":").pop()) - Number(x[0].split(":").pop()));
-    const entries = Object.fromEntries(mine.slice(0, 2));
-    return sealRecord({ v: 1, vault: this.vault.vault.toLowerCase(), owner: this.address.toLowerCase(), fresh: this.#fresh(), entries,
-      at: new Date().toISOString() }, this.#needPhrase());
+    this.#recordId();
+    // one record per owner wallet: every key chain it holds here (the shared vault's and its account's), newest two
+    // keys of each (the current one, and the one before it that shows ours moved the chain on)
+    const owner = this.address.toLowerCase(), journal = this.#read("pending.json", {}), freshAll = this.#read("record.json", {});
+    const ids = new Set([...Object.keys(journal).map((k) => k.split(":").slice(0, 2).join(":")), ...Object.keys(freshAll)]
+      .filter((id) => id.split(":")[1] === owner));
+    const entries = {}, fresh = {};
+    for (const id of ids) {
+      Object.entries(journal).filter(([k]) => k.startsWith(id + ":")).sort((x, y) => Number(y[0].split(":").pop()) - Number(x[0].split(":").pop()))
+        .slice(0, 2).forEach(([k, v]) => { entries[k] = v; });
+      if (freshAll[id]?.fresh !== undefined) fresh[id] = freshAll[id].fresh;
+    }
+    return sealRecord({ v: 2, owner, fresh, entries, at: new Date().toISOString() }, this.#needPhrase());
   }
   /** Bring a sealed record onto this device (from exportRecord or a backup). Keeps whatever is newest. */
   importRecord(blob) {
     const r = openRecord(blob, this.#needPhrase());
-    if (r.vault !== this.vault.vault.toLowerCase() || r.owner !== this.address.toLowerCase()) throw new Error("that record is for another vault");
+    if (r.owner !== this.address.toLowerCase()) throw new Error("that record is for another wallet");
+    const freshIn = r.v === 1 ? { [`${r.vault}:${r.owner}`]: r.fresh } : (r.fresh ?? {});
     const journal = this.#read("pending.json", {});
     for (const [k, v] of Object.entries(r.entries ?? {})) {
       const mine = journal[k];
@@ -472,8 +599,13 @@ export class Agent {
       else if (mine.digest && v.digest && mine.digest !== v.digest) throw new Error(`two different calls were signed with key #${Number(k.split(":").pop()) + 1}: don't sign again, start a recovery`);
     }
     this.#write("pending.json", journal);
-    if (r.fresh !== null && r.fresh !== undefined && (this.#fresh() === null || r.fresh > this.#fresh())) this.#setFresh(r.fresh);
-    return { entries: Object.keys(r.entries ?? {}).length, fresh: r.fresh, at: r.at };
+    const all = this.#read("record.json", {});
+    for (const [id, f] of Object.entries(freshIn)) {
+      if (f === null || f === undefined || (all[id]?.fresh !== undefined && all[id].fresh >= f)) continue;
+      all[id] = { ...(all[id] ?? {}), fresh: Number(f), at: new Date().toISOString() };
+    }
+    this.#write("record.json", all);
+    return { entries: Object.keys(r.entries ?? {}).length, fresh: freshIn[this.#recordId()] ?? null, at: r.at };
   }
   /** Load the record from `backup` and bring it onto this device. */
   async restoreRecord() {
@@ -484,6 +616,7 @@ export class Agent {
   }
   /** The user's word that no other device signed with the current key and didn't send it. Unblocks signing. */
   async trustCurrentKey() {
+    await this.ready();
     const a = await this.vault.account(this.address);
     this.#setFresh(a.index);
     await this.#saveBackup(false);
@@ -496,11 +629,18 @@ export class Agent {
   /** Copy the sealed record to `backup`. `required`: a signature is about to leave, so a failure stops it. */
   async #saveBackup(required) {
     if (!this.backup) return;
-    try { await this.backup.save(this.exportRecord(), this.#backupCtx()); }
+    try {
+      // merge what's already stored (another device, or this owner's other key chain) so nothing is dropped
+      let stored = null;
+      try { stored = await this.backup.load(this.#backupCtx()); } catch { /* unreachable: save below decides */ }
+      if (stored) this.importRecord(stored);
+      await this.backup.save(this.exportRecord(), this.#backupCtx());
+    }
     catch (e) { if (required) throw new Error(`couldn't back up the signing record, so the signature never left this device: ${e.message}`); }
   }
   /** Can this device sign with the vault's current key? { index, canSign, why } */
   async recordState() {
+    await this.ready();
     const a = await this.vault.account(this.address);
     if (ZERO_KEY.test(a.key)) return { index: 0, canSign: false, why: "no vault yet" };
     const journal = this.#read("pending.json", {}), kept = journal[this.#slot(a.index)];
@@ -509,13 +649,14 @@ export class Agent {
       : { index: Number(a.index), canSign: false, why: "no record of this key on this device" };
   }
   #sameAsk(p, w) {
-    return p.kind === w.kind && (w.kind !== "withdraw" || (json(p.ask) === json(w.ask)));
+    return p.kind === w.kind && (w.kind === "cancelRecovery" || json(p.ask) === json(w.ask ?? null));
   }
   /**
    * Sign with the current one-time key and send, through the journal. A call already signed with this key is sent
    * again instead (if it is the same ask); a different ask with the same key is refused.
    */
   async #oneTime(ask, prepare) {
+    await this.ready();
     const a = await this.vault.account(this.address);
     if (ZERO_KEY.test(a.key)) throw new Error("no vault yet: run setupVault() first");
     const journal = this.#read("pending.json", {});
@@ -553,9 +694,14 @@ export class Agent {
     const tokens = [], amounts = [];
     for (const [t, n] of list) { const a = this.token(t); tokens.push(a); amounts.push(await this.units(a, n)); }
     if (!isAddr(to)) throw new Error(`not an address: ${to}`);
+    await this.ready();
     const have = await this.vault.balances(this.address, tokens);
     for (let i = 0; i < tokens.length; i++) if (have[tokens[i]] < amounts[i])
-      throw new Error(`the vault holds ${await this.format(tokens[i], have[tokens[i]])} of ${tokens[i]}, less than asked`);
+      throw new Error(`the ${this.mode} holds ${await this.format(tokens[i], have[tokens[i]])} of ${tokens[i]}, less than asked`);
+    if (this.mode === "account") {
+      const calls = tokens.map((t, i) => (t === TOKENS.ETH ? acall.eth(to, amounts[i]) : acall.erc20Transfer(t, to, amounts[i])));
+      return { ...(await this.execute(calls, { label: "send" })), tokens, amounts, to };
+    }
     const ask = { kind: "withdraw", ask: { tokens: tokens.map((x) => x.toLowerCase()), amounts, to: to.toLowerCase() } };
     const phrase = this.#needPhrase();
     const r = await this.#oneTime(ask, () => this.vault.prepareWithdraw({ phrase, owner: this.address, tokens, amounts, to }));
@@ -566,6 +712,7 @@ export class Agent {
 
   /** Send again a signed call that wasn't mined (after a crash, a timeout, or a revert you have since fixed). */
   async resendPending() {
+    await this.ready();
     const a = await this.vault.account(this.address);
     const kept = this.#read("pending.json", {})[this.#slot(a.index)];
     if (!kept || kept.key !== a.key) return { nothing: true };
@@ -577,6 +724,7 @@ export class Agent {
    * or, with { save: false }, returns it (keep it safe yourself).
    */
   async startRecovery({ save = true } = {}) {
+    await this.ready();
     const p = newPhrase();
     const r = await this.vault.prepareRecovery({ newPhrase: p, owner: this.address });
     if (save) this.store.write("vault-phrase.next.txt", p + "\n");
@@ -586,7 +734,8 @@ export class Agent {
   }
   /** After the delay: the new phrase's key takes over (give the Agent the new phrase from then on). */
   async finishRecovery() {
-    const r = await this.send(finishRecoveryTx({ vault: this.vault.vault }));
+    await this.ready();
+    const r = await this.send(this.mode === "account" ? finishAccountRecoveryTx(this.vault.vault) : finishRecoveryTx({ vault: this.vault.vault }));
     const a = await this.vault.account(this.address);
     this.#setFresh(a.index);                                       // the new phrase has never signed
     return r;
@@ -598,12 +747,14 @@ export class Agent {
 
   /** Everything at a glance, as plain JSON. */
   async status() {
+    await this.ready();
     const [a, bal, eth] = await Promise.all([this.vault.account(this.address), this.vault.balances(this.address), this.ethBalance()]);
     const balances = {};
     for (const [sym, addr] of Object.entries(TOKENS)) balances[sym] = await this.format(addr, bal[addr]);
     const kept = this.#read("pending.json", {})[this.#slot(a.index)];
     return {
       address: this.address, chainId: this.vault.chainId, walletEth: await this.format(TOKENS.ETH, eth),
+      mode: this.mode,
       vault: { address: this.vault.vault, setUp: !ZERO_KEY.test(a.key), keyIndex: Number(a.index), phraseHere: !!this.#phraseOrNull(),
         recovery: a.recoveryAt ? new Date(a.recoveryAt * 1000).toISOString() : null, balances,
         pending: kept && kept.key === a.key ? { kind: kept.kind, ask: kept.ask, sent: !!kept.sent, hash: kept.hash ?? null } : null,

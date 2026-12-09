@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import SERVER, Client, generate_key, sign_day, trade_line
+from .account import Accounts, call as acall, finish_account_recovery_tx
 from .vault import (CHAIN_ID, RPC, TOKENS, VAULT, Vault, _k, approve_tx, deposit_eth_tx, deposit_tx, finish_recovery_tx, new_phrase, seed_of,
                     phrase_valid, setup_tx)
 
@@ -209,15 +210,91 @@ class KeyWallet:
         return r("eth_sendRawTransaction", [raw])
 
 
+_EXECUTION_FAILED = "0x" + _k(b"ExecutionFailed(uint64,bytes32,bytes)").hex()
+_SIGNED_TOO_LATE = "0x" + _k(b"SignedTooLate(uint64,uint64)").hex()
+
+
+def _revert_text(data: str) -> str:
+    """The reason inside ExecutionFailed(index, callsHash, bytes reason): which call, and its Error(string) if any."""
+    try:
+        h = str(data)[2:]
+        off = int(h[64:128], 16) * 2
+        n = int(h[off:off + 64], 16)
+        r = h[off + 64:off + 64 + n * 2]
+        i = int(r[8:72], 16) if len(r) >= 72 else None
+        p = r.find("08c379a0")
+        if p >= 0:
+            t = r[p + 8:]
+            ln = int(t[64:128], 16)
+            return f"call {i}: " + bytes.fromhex(t[128:128 + ln * 2]).decode("utf-8", "replace")
+        return f"call {i} reverted"
+    except Exception:
+        return "reverted"
+
+
+class _AccountBackend:
+    """A Quantum Account behind the interface the Agent uses for the vault (account mode)."""
+
+    def __init__(self, accounts: Accounts, owner: str, rpc_call):
+        self.accounts, self.owner, self._call_rpc, self.chain_id, self._at, self.kind = accounts, owner, rpc_call, accounts.chain_id, None, "account"
+
+    @property
+    def vault(self) -> str:
+        if not self._at:
+            self._at = checksum(self.accounts.account_of(self.owner))
+        return self._at
+
+    def _rpc(self, method: str, params: list):
+        return self._call_rpc(method, params)
+
+    def account(self, _owner=None) -> dict:
+        return self.accounts.state(self.vault)
+
+    def now(self) -> int:
+        return self.accounts.now()
+
+    def balances(self, _owner, tokens=None) -> dict:
+        tokens = list(TOKENS.values()) if tokens is None else tokens
+        out = {}
+        for t in tokens:
+            if t == TOKENS["ETH"]:
+                out[t] = int(self._call_rpc("eth_getBalance", [self.vault, "latest"]), 16)
+            else:
+                r = self._call_rpc("eth_call", [{"to": t, "data": "0x70a08231" + self.vault[2:].lower().rjust(64, "0")}, "latest"])
+                out[t] = int(r if r not in (None, "0x") else "0x0", 16)
+        return out
+
+    def min_flyai_for_others(self) -> int:
+        return 0
+
+    def phrase_matches(self, phrase, owner) -> bool:
+        return self.accounts.phrase_matches(phrase, owner)
+
+    def prepare_cancel_recovery(self, phrase, owner):
+        return self.accounts.prepare_cancel_recovery(phrase, owner)
+
+    def prepare_recovery(self, new_phrase_words, owner):
+        return self.accounts.prepare_recovery(new_phrase_words, owner)
+
+
 class Agent:
     def __init__(self, private_key: str | None = None, wallet=None, phrase: str | None = None, log_seed: str | None = None,
                  agent_id: int | None = None, state_dir: str = ".flyai-agent", rpc: str = RPC, vault: str = VAULT,
-                 chain_id: int = CHAIN_ID, server: str = SERVER, relay: str = RELAY, backup=None):
+                 chain_id: int = CHAIN_ID, server: str = SERVER, relay: str = RELAY, backup=None, account=None):
         self.wallet = wallet or (KeyWallet(private_key, rpc, chain_id) if private_key else None)
         if not self.wallet or not getattr(self.wallet, "address", None) or not hasattr(self.wallet, "send_transaction"):
             raise ValueError("give private_key, or a wallet with address and send_transaction")
         self.address = checksum(self.wallet.address)
-        self.vault = Vault(rpc=rpc, vault=vault, chain_id=chain_id)
+        self._opts = dict(rpc=rpc, vault=vault, chain_id=chain_id, server=server, relay=relay, state_dir=state_dir)
+        self._rpc_plain = Vault(rpc=rpc, vault=vault, chain_id=chain_id)._rpc
+        # account mode (account={"factory": ...}): the agent's assets live in its own Quantum Account, not the shared vault
+        self.mode = "account" if account else "vault"
+        if account:
+            factory = account.get("factory") if isinstance(account, dict) else account
+            self.accounts = Accounts(rpc=rpc, factory=factory, chain_id=chain_id)
+            self.vault = _AccountBackend(self.accounts, self.address, self._rpc_plain)
+        else:
+            self.vault = Vault(rpc=rpc, vault=vault, chain_id=chain_id)
         self.state_dir = Path(state_dir)
         self.backup = backup
         self.agent_id = None if agent_id in (None, "") else int(agent_id)
@@ -232,6 +309,9 @@ class Agent:
         env = os.environ if env is None else env
         if not env.get("FLYAI_AGENT_KEY") and "wallet" not in extra and "private_key" not in extra:
             raise ValueError("set FLYAI_AGENT_KEY to the agent wallet's private key")
+        from .account import FACTORY as _F
+        if (env.get("FLYAI_ACCOUNT_FACTORY") or (env.get("FLYAI_ACCOUNT") == "1" and _F)) and "account" not in extra:
+            extra["account"] = {"factory": env.get("FLYAI_ACCOUNT_FACTORY") or _F}
         if env.get("FLYAI_RECORD_BACKUP") == "flyai" and "backup" not in extra:
             extra["backup"] = flyai_backup()
         kw = dict(private_key=env.get("FLYAI_AGENT_KEY"), phrase=env.get("FLYAI_VAULT_PHRASE"), log_seed=env.get("FLYAI_LOG_SEED"),
@@ -378,6 +458,16 @@ class Agent:
         if not _is_addr(collection) or not _is_addr(to):
             raise ValueError("collection and to are addresses")
         i, n = int(token_id), int(amount)
+        if self.mode == "account":                       # from the account, signed with a one-time key
+            frm = self.vault.vault
+            if self.is_erc1155(collection):
+                have = int(self._eth_call(collection, "0x00fdd58e" + _word(frm) + _word(i)), 16)
+                if have < n:
+                    raise ValueError(f"the account holds {have} of id {i}")
+                return {**self.execute([acall.erc1155_send(collection, frm, to, i, n)], label="nft"), "standard": "ERC-1155", "collection": collection, "id": i, "amount": n, "to": to}
+            if ("0x" + self._eth_call(collection, "0x6352211e" + _word(i))[-40:]).lower() != frm.lower():
+                raise ValueError(f"the account doesn't own #{i} of {collection}")
+            return {**self.execute([acall.erc721_send(collection, frm, to, i)], label="nft"), "standard": "ERC-721", "collection": collection, "id": i, "to": to}
         if self.is_erc1155(collection):
             have = int(self._eth_call(collection, "0x00fdd58e" + _word(self.address) + _word(i)), 16)
             if have < n:
@@ -408,7 +498,8 @@ class Agent:
         """A swap quote on Robinhood Chain through Relay (https://relay.link). Nothing is sent. app_fee: {recipient, bps}."""
         tin, tout = self.token(frm), self.token(to)
         n = self.units(tin, amount)
-        body = {"user": self.address, "recipient": self.address, "originChainId": self.vault.chain_id, "destinationChainId": self.vault.chain_id,
+        who = self.vault.vault if self.mode == "account" else self.address
+        body = {"user": who, "recipient": who, "originChainId": self.vault.chain_id, "destinationChainId": self.vault.chain_id,
                 "originCurrency": tin, "destinationCurrency": tout, "amount": str(n), "tradeType": "EXACT_INPUT"}
         if app_fee:
             body["appFees"] = [{"recipient": app_fee["recipient"], "fee": str(app_fee["bps"])}]
@@ -459,8 +550,13 @@ class Agent:
             if fresh["amount_out"] < q["amount_out"] * (1 - max_drop):
                 raise RuntimeError(f"the price moved: you'd now get {fresh['amount_out_text']} instead of {q['amount_out_text']}. Get a new quote")
             q = fresh
+        txs = self._check_relay(q)
+        if self.mode == "account":                       # the whole route in one signed execute
+            r = self.execute([{"to": t["to"], "value": t["value"], "data": t["data"]} for t in txs], label="swap")
+            return {"hashes": [r["hash"]], "key_index": r["key_index"], "from": q["from"], "to": q["to"], "amount_in": q["amount_in"],
+                    "amount_out": q["amount_out"], "amount_out_text": q["amount_out_text"]}
         hashes = []
-        for tx in self._check_relay(q):
+        for tx in txs:
             try:
                 hashes.append(self.send(tx)["hash"])
             except RuntimeError as e:
@@ -472,7 +568,9 @@ class Agent:
 
     # ---- vault ----
     def setup_vault(self) -> dict:
-        """Set the vault up once. Makes and saves a 24-word phrase if there is none. Safe to call again."""
+        """Set the vault (or, in account mode, the Quantum Account) up once. Makes a 24-word phrase if there is none."""
+        if self.mode == "account":
+            return self._setup_account()
         a = self.vault.account(self.address)
         phrase, made = self._phrase_or_none(), False
         if a["key"] != _ZERO:
@@ -493,8 +591,61 @@ class Agent:
             out["note"] = "24 new words saved: back them up offline. With this wallet they are the only way to take tokens out."
         return out
 
+    def _setup_account(self) -> dict:
+        at = self.vault.vault
+        st = self.accounts.state(at)
+        phrase, made = self._phrase_or_none(), False
+        if st["exists"]:
+            if st["owner"].lower() != self.address.lower():
+                raise ValueError("this account belongs to another wallet")
+            if not phrase:
+                raise ValueError("this wallet's Quantum Account exists, but no phrase is here: set FLYAI_VAULT_PHRASE or put it in vault-phrase.txt")
+            if not self.accounts.phrase_matches(phrase, self.address):
+                raise ValueError("this phrase isn't the one behind this account")
+            return {"already": True, "address": self.address, "account": at}
+        if not phrase:
+            phrase, made = new_phrase(), True
+            self._write_text("vault-phrase.txt", phrase + "\n")
+            self._phrase = phrase
+        r = self.send(self.accounts.create_tx(phrase, self.address)["tx"])
+        self._set_fresh(0)
+        self._save_backup(False)
+        return {**r, "address": self.address, "account": at, "phrase_file": str(self._file("vault-phrase.txt")) if made else None}
+
+    def execute(self, calls: list[dict], label: str | None = None) -> dict:
+        """Account mode: run any calls from the account, signed with the next one-time key. calls: [{to, value, data}]"""
+        if self.mode != "account":
+            raise ValueError("execute is for account mode (give account={'factory': ...})")
+        norm = [{"to": checksum(c["to"]), "value": int(c.get("value", 0)), "data": str(c.get("data") or "0x").lower()} for c in calls]
+        ask = {"label": label, "calls": [{"to": c["to"].lower(), "value": str(c["value"]), "data": c["data"]} for c in norm]}
+        phrase = self._need_phrase()
+        r = self._one_time("execute", ask, lambda: self.accounts.prepare_execute(phrase, self.address, norm))
+        # the account burns the key even when the calls fail (see QuantumAccount.sol): read what it says happened
+        rc = self._rpc_plain("eth_getTransactionReceipt", [r["hash"]]) or {}
+        logs = [lg for lg in rc.get("logs") or [] if lg["address"].lower() == self.vault.vault.lower()]
+        failed = next((lg for lg in logs if lg["topics"][0] == _EXECUTION_FAILED), None)
+        if failed:
+            e = RuntimeError(f"the calls didn't run (one-time key #{r['key_index'] + 1} was used; sign again with the next one): {_revert_text(failed['data'])}")
+            e.code, e.hash = "calls-failed", r["hash"]
+            raise e
+        if any(lg["topics"][0] == _SIGNED_TOO_LATE for lg in logs):
+            e = RuntimeError(f"it arrived after its deadline, so nothing ran (one-time key #{r['key_index'] + 1} was used)")
+            e.code, e.hash = "too-late", r["hash"]
+            raise e
+        return r
+
+    def move_from_vault(self, token, amount=None) -> dict:
+        """Account mode: send what the shared vault holds into the account (one vault withdrawal to the account's address)."""
+        o = self._opts
+        legacy = Agent(wallet=self.wallet, phrase=self._need_phrase(), backup=self.backup, state_dir=o["state_dir"], rpc=o["rpc"],
+                       vault=o["vault"], chain_id=o["chain_id"], server=o["server"], relay=o["relay"])
+        return legacy.withdraw(token, amount, self.vault.vault)
+
     def deposit(self, token, amount) -> dict:
-        """Deposit `amount` of `token` (approves first when needed). Tokens other than FLYAI need 200,000 FLYAI in the vault."""
+        """Deposit `amount` of `token` (approves first when needed). Tokens other than FLYAI need 200,000 FLYAI in the vault.
+        In account mode: send it from the wallet into the account."""
+        if self.mode == "account":
+            return self.transfer(token, amount, self.vault.vault)
         t = self.token(token)
         n = self.units(t, amount)
         if self.vault.account(self.address)["key"] == _ZERO:
@@ -533,19 +684,26 @@ class Agent:
         return bool(prev and (prev.get("done") or prev.get("sent")) and int(index) > 0)
 
     def export_record(self) -> str:
-        """What this device holds for this vault, sealed with the 24 words (a string you can keep anywhere)."""
-        rid, journal = self._record_id(), self._read("pending.json", {})
-        # only the newest two keys matter (the current one, and the one before it that shows ours moved the vault on)
-        mine = sorted(((k, v) for k, v in journal.items() if k.startswith(rid + ":")), key=lambda kv: -int(kv[0].split(":")[-1]))
-        entries = dict(mine[:2])
-        return seal_record({"v": 1, "vault": self.vault.vault.lower(), "owner": self.address.lower(), "fresh": self._fresh(),
-                            "entries": entries, "at": datetime.now(timezone.utc).isoformat()}, self._need_phrase())
+        """What this device holds for this owner wallet (the vault's key chain and the account's), sealed with the 24 words."""
+        owner, journal, fresh_all = self.address.lower(), self._read("pending.json", {}), self._read("record.json", {})
+        ids = {":".join(k.split(":")[:2]) for k in journal} | set(fresh_all)
+        ids = {i for i in ids if i.split(":")[1] == owner}
+        entries, fresh = {}, {}
+        for rid in ids:
+            # the newest two keys of each chain (the current one, and the one before it that shows ours moved it on)
+            mine = sorted(((k, v) for k, v in journal.items() if k.startswith(rid + ":")), key=lambda kv: -int(kv[0].split(":")[-1]))
+            entries.update(dict(mine[:2]))
+            if (fresh_all.get(rid) or {}).get("fresh") is not None:
+                fresh[rid] = fresh_all[rid]["fresh"]
+        return seal_record({"v": 2, "owner": owner, "fresh": fresh, "entries": entries, "at": datetime.now(timezone.utc).isoformat()},
+                           self._need_phrase())
 
     def import_record(self, blob: str) -> dict:
         """Bring a sealed record onto this device (from export_record or a backup). Keeps whatever is newest."""
         r = open_record(blob, self._need_phrase())
-        if r.get("vault") != self.vault.vault.lower() or r.get("owner") != self.address.lower():
-            raise ValueError("that record is for another vault")
+        if r.get("owner") != self.address.lower():
+            raise ValueError("that record is for another wallet")
+        fresh_in = {f"{r['vault']}:{r['owner']}": r.get("fresh")} if r.get("v") == 1 else (r.get("fresh") or {})
         journal = self._read("pending.json", {})
         for k, v in (r.get("entries") or {}).items():
             mine = journal.get(k)
@@ -554,9 +712,13 @@ class Agent:
             elif mine.get("digest") and v.get("digest") and mine["digest"] != v["digest"]:
                 raise RuntimeError(f"two different calls were signed with key #{int(k.split(':')[-1]) + 1}: don't sign again, start a recovery")
         self._write("pending.json", journal)
-        if r.get("fresh") is not None and (self._fresh() is None or r["fresh"] > self._fresh()):
-            self._set_fresh(r["fresh"])
-        return {"entries": len(r.get("entries") or {}), "fresh": r.get("fresh"), "at": r.get("at")}
+        all_f = self._read("record.json", {})
+        for rid, f in fresh_in.items():
+            if f is None or ((all_f.get(rid) or {}).get("fresh") is not None and all_f[rid]["fresh"] >= f):
+                continue
+            all_f[rid] = {**(all_f.get(rid) or {}), "fresh": int(f), "at": datetime.now(timezone.utc).isoformat()}
+        self._write("record.json", all_f)
+        return {"entries": len(r.get("entries") or {}), "fresh": fresh_in.get(self._record_id()), "at": r.get("at")}
 
     def restore_record(self) -> dict:
         """Load the record from `backup` and bring it onto this device."""
@@ -580,6 +742,13 @@ class Agent:
         if not self.backup:
             return
         try:
+            # merge what's already stored (another device, or this owner's other key chain) so nothing is dropped
+            try:
+                stored = self.backup.load(self._backup_ctx())
+            except Exception:
+                stored = None
+            if stored:
+                self.import_record(stored)
             self.backup.save(self.export_record(), self._backup_ctx())
         except Exception as e:
             if required:
@@ -612,7 +781,7 @@ class Agent:
                                    "with a new phrase instead (start_recovery).")
             del journal[slot]
             kept = None
-        if kept and (kept["kind"] != kind or (kind == "withdraw" and kept.get("ask") != ask)):
+        if kept and (kept["kind"] != kind or (kind != "cancelRecovery" and kept.get("ask") != ask)):
             raise RuntimeError(f"key #{a['index'] + 1} already signed a different {kept['kind']} ({json.dumps(kept.get('ask'))}). "
                                "Call resend_pending() to finish it first; a one-time key can't sign two different calls.")
         if not kept:
@@ -646,7 +815,10 @@ class Agent:
         have = self.vault.balances(self.address, tokens)
         for tk, n in zip(tokens, amounts):
             if have[tk] < n:
-                raise ValueError(f"the vault holds {self.format(tk, have[tk])} of {tk}, less than asked")
+                raise ValueError(f"the {self.mode} holds {self.format(tk, have[tk])} of {tk}, less than asked")
+        if self.mode == "account":
+            calls = [acall.eth(to, n) if t == TOKENS["ETH"] else acall.erc20_transfer(t, to, n) for t, n in zip(tokens, amounts)]
+            return {**self.execute(calls, label="send"), "tokens": tokens, "amounts": amounts, "to": to}
         ask = {"tokens": [x.lower() for x in tokens], "amounts": [str(n) for n in amounts], "to": to.lower()}
         phrase = self._need_phrase()
         r = self._one_time("withdraw", ask, lambda: self.vault.prepare_withdraw(phrase, self.address, tokens, amounts, to))
@@ -677,7 +849,7 @@ class Agent:
 
     def finish_recovery(self) -> dict:
         """After the delay: the new phrase's key takes over (give the Agent the new phrase from then on)."""
-        r = self.send(finish_recovery_tx(self.vault.vault))
+        r = self.send(finish_account_recovery_tx(self.vault.vault) if self.mode == "account" else finish_recovery_tx(self.vault.vault))
         self._set_fresh(self.vault.account(self.address)["index"])    # the new phrase has never signed
         return r
 
@@ -690,7 +862,7 @@ class Agent:
         bal = self.vault.balances(self.address)
         kept = self._read("pending.json", {}).get(self._slot(a["index"]))
         return {
-            "address": self.address, "chain_id": self.vault.chain_id, "wallet_eth": self.format(TOKENS["ETH"], self.eth_balance()),
+            "address": self.address, "chain_id": self.vault.chain_id, "wallet_eth": self.format(TOKENS["ETH"], self.eth_balance()), "mode": self.mode,
             "vault": {"address": self.vault.vault, "set_up": a["key"] != _ZERO, "key_index": a["index"],
                       "phrase_here": bool(self._phrase_or_none()),
                       "recovery": datetime.fromtimestamp(a["recovery_at"], timezone.utc).isoformat() if a["recovery_at"] else None,

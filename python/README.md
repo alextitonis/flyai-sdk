@@ -264,8 +264,8 @@ short-lived, so a quote older than 10 seconds is fetched again, and the swap is 
 1% less (`maxDrop`).
 
 **In a browser.** `flyai-agent-log/agent-core` is the same `Agent` without Node's file system: give it a store, such as
-`localStorageStore()`. [`examples/wallet`](https://github.com/alextitonis/flyai-sdk/tree/main/examples/wallet) is a Next.js wallet built on it where the wallet IS the
-Quantum Vault: receive, send and convert, all from the vault, with no MetaMask needed.
+`localStorageStore()`. [`examples/wallet`](https://github.com/alextitonis/flyai-sdk/tree/main/examples/wallet) is a Next.js wallet on Quantum Accounts: receive, send,
+NFTs and convert, all from your own account, with no MetaMask needed.
 
 Amounts are decimal strings in token units (`"1.5"`) or base units (`1500000000000000000n`). Tokens are `FLYAI`, `ETH`,
 `USDG`, `NVDA` or an address. Other tokens than FLYAI (ETH included) need 200,000 FLYAI in the vault first.
@@ -295,6 +295,30 @@ The record is sealed with the 24 words (AES-256-GCM) and can be kept anywhere:
 replace it: each upload is signed. Any other place works too: `backup` is just `{ save(blob), load() }`. If a backup is
 set and fails, the signature never leaves the device. Command line: `flyai-agent-log agent record [--import … |
 --restore | --trust]`.
+
+**Quantum Accounts (account mode).** Instead of the shared vault, an agent can have a Quantum Account of its own: a
+small contract (`QuantumAccount.sol`) that holds ETH, any token and NFTs directly and runs any transaction the agent's
+wallet sends AND a one-time key signs. There's no deposit step, and a swap or a batch of payments is one signature.
+
+```python
+agent = Agent(private_key=key, phrase=words, account={"factory": factory})   # or FLYAI_ACCOUNT=1 / FLYAI_ACCOUNT_FACTORY
+agent.vault.vault                         # the account's address, known before it exists
+agent.setup_vault()                       # creates it with key #1 of the 24 words
+agent.pay("USDG", "5", "0x…")             # pay, withdraw, send_nft and swap all run from the account
+agent.execute([{"to": to, "value": 0, "data": data}])   # or any calls, batched, one signature
+agent.move_from_vault("FLYAI", "1000")    # bring what the shared vault holds over
+```
+
+- The account's address comes from the factory (CREATE2 from the owner's address), so funds can arrive before it
+  exists. `flyai_agent_log.account` has the encoders, digests and `Accounts` for direct use.
+- Account keys come from the same 24 words under their own domain (`"fly.ai QuantumAccount v1|"`), so they never
+  share a secret with the vault's keys.
+- A valid signature always uses its key, even when the calls fail or arrive after the deadline. The calls run all or
+  nothing; `execute` then throws with `code: "calls-failed"` (or `"too-late"`) and the reason. A transaction sent with
+  too little gas for its calls reverts instead, so gas estimates always cover them.
+- One signing record covers both the vault's key chain and the account's.
+- Gas: the agent's wallet sends and pays (about 280,000 gas for an `execute` with one transfer, 224,000 to create).
+  The account can top it up: `execute([call.eth(agent.address, amount)])` (`from flyai_agent_log.account import call`).
 
 **The log.** `recordTrade({ symbol, side, qty, usd, price, tx })` adds a line to the day's log, and `submitDay()` signs
 yesterday over the agent's wallet and sends it to the validators. `logPublicKey()` gives the key for the agent's

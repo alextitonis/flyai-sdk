@@ -7,7 +7,7 @@ export interface Tx { to: string; data: Hex; value: bigint }
 /** Anything that can send a transaction from the agent's address (a viem WalletClient wrapper, a hardware wallet, …). */
 export interface WalletLike { address: string; sendTransaction(tx: { to: string; data: Hex; value: bigint }): Promise<Hex> }
 export interface Sent { hash: Hex; block?: number }
-export interface OneTimeSent extends Sent { keyIndex: number; kind: "withdraw" | "cancelRecovery" }
+export interface OneTimeSent extends Sent { keyIndex: number; kind: "withdraw" | "cancelRecovery" | "execute" }
 
 export declare function rlp(x: Uint8Array | bigint | number | string | unknown[]): Uint8Array;
 export declare function addressOf(privateKey: Hex): string;
@@ -45,7 +45,7 @@ export declare class NoRecordError extends Error { code: "no-record"; index: num
 
 export interface AgentOptions {
   privateKey?: Hex; wallet?: WalletLike; phrase?: string; logSeed?: Hex; agentId?: number | string;
-  store: Store; backup?: RecordBackup; rpc?: string; vault?: string; chainId?: number; server?: string; relay?: string;
+  store: Store; backup?: RecordBackup; /** account mode: the agent's assets live in its own Quantum Account */ account?: { factory: string } | string; rpc?: string; vault?: string; chainId?: number; server?: string; relay?: string;
 }
 export interface SwapQuote { from: string; to: string; amountIn: bigint; amountOut: bigint; amountOutText: string | null; minOut: bigint | null; fees: unknown; quote: unknown; at: number; appFee: { recipient: string; bps: number } | null }
 export interface AgentStatus {
@@ -89,6 +89,13 @@ export declare class Agent {
   cancelRecovery(): Promise<OneTimeSent>;
   status(): Promise<AgentStatus>;
   readonly store: Store;
+  readonly mode: "vault" | "account";
+  /** Account mode: resolves the account's address (known before it exists). */
+  ready(): Promise<this>;
+  /** Account mode: run any calls from the account with one one-time signature. Throws (code "calls-failed" / "too-late") if they didn't run; the key is used either way. */
+  execute(calls: { to: string; value?: bigint; data?: Hex }[], opts?: { label?: string }): Promise<OneTimeSent>;
+  /** Account mode: one vault withdrawal into the account. */
+  moveFromVault(token: string | [string, Amount][], amount?: Amount): Promise<OneTimeSent>;
   backup: RecordBackup | null;
   /** This device's signing record for the vault, sealed with the 24 words. */
   exportRecord(): string;
