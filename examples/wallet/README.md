@@ -1,19 +1,25 @@
-# Test wallet (Next.js)
+# Quantum Vault wallet (Next.js)
 
-A wallet for Robinhood Chain that runs in the browser, built on `flyai-agent-log`. It doesn't need MetaMask or any
-other wallet. It is a test app: use small amounts.
+A wallet for Robinhood Chain where the wallet IS fly.ai's Quantum Vault. Everything you hold sits in the vault, and
+moving it out needs two keys: this browser's key AND a post-quantum one-time signature from 24 words. It runs in the
+browser on `flyai-agent-log`, and doesn't need MetaMask or any other wallet. It is a test app: use small amounts.
 
-- **Holdings:** ETH and every token the wallet holds (found through the explorer, balances read from the chain). Add
-  any token by its address.
-- **NFTs:** ERC-721 and ERC-1155 with their images. Send one to any address.
-- **Send:** ETH or any token, to any address.
-- **Convert:** swap any two tokens through [Relay](https://relay.link). Every transaction in the route is checked before
-  it's sent, as in the SDK.
-- **Quantum Vault:** create or enter the 24 words, set the vault up, deposit, withdraw, or pay someone straight from
-  the vault. Each withdrawal is signed with a post-quantum one-time key, and the journal makes sure no key signs twice.
-- **Activity:** the wallet's recent transactions, linked to the explorer.
+- **Vault:** what the vault holds, and the post-quantum key number in use.
+- **Receive:** the address to send funds to. What arrives shows up as "Arrived, not protected yet", and one tap
+  moves it into the vault. (The vault only credits deposits its owner makes, so funds land at the owner's address
+  first.) Any token can be added by its address.
+- **Send:** pays straight from the vault to any address, each payment signed with the next one-time key.
+- **Convert:** takes tokens out of the vault, swaps them through [Relay](https://relay.link) (every transaction in the
+  route checked first), and puts the result back, behind one confirm. If the swap fails, the tokens go straight back
+  into the vault.
+- **Activity** and **Settings** (back up the key and the words, lock, remove from this browser).
 
-Every money move shows a summary first and only goes ahead on Confirm.
+Every money move shows a summary first and only goes ahead on Confirm. A signed payment that wasn't mined is kept and
+offered again ("Send again"): a one-time key never signs two different payments.
+
+Rules of the vault, shown in the app: until the vault holds 200,000 FLYAI only FLYAI can go in, then ETH and any other
+token too. A little ETH stays outside the vault to pay gas (the app keeps enough for about 10 withdrawals, from the
+chain's gas price) and won't sign a payment it can't send. NFTs can't go in the vault yet.
 
 ## Run it
 
@@ -27,12 +33,12 @@ npm run dev        # http://localhost:3000
 
 ## Keys
 
-Create a new key or import one. It's encrypted with your password (PBKDF2-SHA256, 600,000 rounds, then AES-256-GCM)
-and kept in this browser's `localStorage`. The vault's 24 words are encrypted the same way. Nothing is sent anywhere:
+**Create a vault** makes a key and 24 words. **Restore a vault** takes both back. They're encrypted with your password
+(PBKDF2-SHA256, 600,000 rounds, then AES-256-GCM) and kept in this browser's `localStorage`. Nothing is sent anywhere:
 the app only talks to the chain's RPC, the explorer and Relay.
 
-Back up the key and the words from **Settings**. Keeping both in one browser is convenient for testing, but it puts
-the vault's two keys in one place. For real funds, keep the words offline and enter them only when you withdraw.
+Back both up from **Settings**: you need both to take anything out. Keeping both in one browser is convenient for
+testing, but it puts the vault's two keys in one place.
 
 ## Testing against a fork
 
@@ -40,13 +46,15 @@ the vault's two keys in one place. For real funds, keep the words offline and en
 anvil --fork-url https://rpc.mainnet.chain.robinhood.com --port 8547
 ```
 
-Then open the app with `?rpc=http://127.0.0.1:8547`. The vault, sending and NFTs work on a fork as on the real chain.
-Swaps need a freshly started fork: Relay prices each route from the live chain, so once the fork's pools are a few
-minutes old some routes fail their minimum output. The app then says to get a new quote. The explorer shows the real
-chain, so Activity and NFTs don't show what happened on the fork.
+Then open the app with `?rpc=http://127.0.0.1:8547`. Mine one block first (`cast rpc evm_mine`), or a fresh fork
+rejects calls. Setup, receiving, protecting, sending and recovery work on a fork as on the real chain. Swaps need a
+freshly started fork: Relay prices each route from the live chain, so once the fork's pools are a few minutes old some
+routes fail (the app then puts the tokens back). Anvil's default gas price is about 50 times Robinhood Chain's, so give
+the address more ETH than you would on the real chain. The explorer shows the real chain, so Activity doesn't show
+what happened on the fork.
 
 ## How it's built
 
 `app/page.jsx` is the whole app. It uses `Agent` from `flyai-agent-log/agent-core` (the browser build of the SDK's
-agent, with `localStorageStore()` for its journal) and `newPhrase` from `flyai-agent-log/vault`. `lib/keystore.js`
-encrypts the secrets and `lib/explorer.js` reads Blockscout.
+agent, with `localStorageStore()` for its one-time-key journal) and `newPhrase` from `flyai-agent-log/vault`.
+`lib/keystore.js` encrypts the secrets and `lib/explorer.js` reads Blockscout.

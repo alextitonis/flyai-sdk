@@ -264,8 +264,8 @@ short-lived, so a quote older than 10 seconds is fetched again, and the swap is 
 1% less (`maxDrop`).
 
 **In a browser.** `flyai-agent-log/agent-core` is the same `Agent` without Node's file system: give it a store, such as
-`localStorageStore()`. [`examples/wallet`](https://github.com/alextitonis/flyai-sdk/tree/main/examples/wallet) is a Next.js test wallet built on it, with holdings, NFTs,
-send, swap and the vault, and no MetaMask needed.
+`localStorageStore()`. [`examples/wallet`](https://github.com/alextitonis/flyai-sdk/tree/main/examples/wallet) is a Next.js wallet built on it where the wallet IS the
+Quantum Vault: receive, send and convert, all from the vault, with no MetaMask needed.
 
 Amounts are decimal strings in token units (`"1.5"`) or base units (`1500000000000000000n`). Tokens are `FLYAI`, `ETH`,
 `USDG`, `NVDA` or an address. Other tokens than FLYAI (ETH included) need 200,000 FLYAI in the vault first.
