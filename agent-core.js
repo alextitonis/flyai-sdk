@@ -254,8 +254,10 @@ export class Agent {
     // finality (0.13.0, from an independent review): "receipt" = N blocks on top (trusts the sequencer), "safe" = its
     // batch is on the parent chain (Nitro's safe tag, minutes), "finalized" = that parent block is final (longer)
     this.freshness = freshness ? { registry: typeof freshness === "string" ? freshness : (freshness.registry ?? FRESHNESS_REGISTRY),
-      confirmations: Number(freshness.confirmations ?? 2), finality: freshness.finality ?? "receipt",
-      timeoutMs: freshness.timeoutMs ?? null, pollMs: Number(freshness.pollMs ?? 3000) } : null;
+      // taken as given and checked below, never converted (0.14.1, from the phase 5 review: Number() let "3000" through)
+      // only a missing setting gets its default; null is refused, as in Python
+      confirmations: freshness.confirmations === undefined ? 2 : freshness.confirmations, finality: freshness.finality ?? "receipt",
+      timeoutMs: freshness.timeoutMs ?? null, pollMs: freshness.pollMs === undefined ? 3000 : freshness.pollMs } : null;
     if (this.freshness && !this.freshness.registry) throw new Error("freshness: no FreshnessRegistry on this chain yet: pass { registry }");
     if (this.freshness && !["receipt", "safe", "finalized"].includes(this.freshness.finality))
       throw new Error('freshness.finality is "receipt", "safe" or "finalized"');
@@ -263,7 +265,7 @@ export class Agent {
     if (this.freshness) {
       const { confirmations: c, timeoutMs: t, pollMs: p } = this.freshness;
       if (!Number.isSafeInteger(c) || c < 0) throw new Error("freshness.confirmations is a whole number, 0 or more");
-      if (!(Number.isFinite(p) && p > 0)) throw new Error("freshness.pollMs is a number of milliseconds above 0");
+      if (!(typeof p === "number" && Number.isFinite(p) && p > 0)) throw new Error("freshness.pollMs is a number of milliseconds above 0");
       if (t !== null && !(typeof t === "number" && Number.isFinite(t) && t > 0)) throw new Error("freshness.timeoutMs is a number of milliseconds above 0 (or leave it out)");
     }
     this.relay = relay;

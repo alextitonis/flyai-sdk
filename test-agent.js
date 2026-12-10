@@ -103,6 +103,9 @@ check("account: execute and cancel calldata", executeTx(A.account, { calls: ac, 
     /confirmations/.test(mk({ confirmations: -1 })) && /confirmations/.test(mk({ confirmations: 1.5 })) && /pollMs/.test(mk({ pollMs: 0 }))
       && /pollMs/.test(mk({ pollMs: Infinity })) && /timeoutMs/.test(mk({ timeoutMs: -5 })) && /timeoutMs/.test(mk({ timeoutMs: "60000" }))
       && mk({ confirmations: 0, pollMs: 10, timeoutMs: 1000 }) === "ok");
+  check("freshness settings: numbers given as strings are refused, not converted (as in Python)",
+    /confirmations/.test(mk({ confirmations: "2" })) && /pollMs/.test(mk({ pollMs: "3000" })) && /confirmations/.test(mk({ confirmations: true }))
+      && /pollMs/.test(mk({ pollMs: null })) && mk({}) === "ok");
   const D = "0x" + "ab".repeat(32), OTHER = "0x" + "cd".repeat(32), E = "0x" + "00".repeat(32);
   const base = { finality: "receipt", confirmations: 2, pollMs: 20, digest: D, keyNo: 4n, head: async () => 100, hasTag: async () => true };
   const res = (d) => async () => ({ digest: d, empty: d === E });

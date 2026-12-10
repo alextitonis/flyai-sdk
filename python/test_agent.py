@@ -123,6 +123,9 @@ check("freshness settings: negative or fractional confirmations, zero/infinite p
       "confirmations" in _mk({"confirmations": -1}) and "confirmations" in _mk({"confirmations": 1.5}) and "poll" in _mk({"poll": 0})
       and "poll" in _mk({"poll": float("inf")}) and "timeout" in _mk({"timeout": -5}) and "timeout" in _mk({"timeout": "60"})
       and _mk({"confirmations": 0, "poll": 0.01, "timeout": 1}) == "ok")
+check("freshness settings: numbers given as strings are refused, not converted (as in JS)",
+      "confirmations" in _mk({"confirmations": "2"}) and "poll" in _mk({"poll": "3"}) and "confirmations" in _mk({"confirmations": True})
+      and "poll" in _mk({"poll": None}) and _mk({}) == "ok")
 _D, _O, _E = "0x" + "ab" * 32, "0x" + "cd" * 32, "0x" + "00" * 32
 def _run(**o):
     a = dict(finality="receipt", confirmations=2, poll=0.02, timeout=1, digest=_D, key_no=4, head=lambda: 100, has_tag=lambda t: True,

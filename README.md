@@ -335,7 +335,8 @@ A reservation a reorg dropped never shows at that point, and another device's sh
 after `timeoutMs` (5, 45 or 90 minutes by default), the call is not sent; sending again later sends the same call.
 The deadline is a hard one (0.14.0): a slow RPC can't hold the wait past it, and a reading that comes back after it
 doesn't count. `confirmations` must be a whole number (0 or more), `pollMs` and `timeoutMs` positive numbers; anything
-else is refused when the agent is made, not quietly rounded.
+else, including a number written as a string or `null`, is refused when the agent is made, never converted or rounded
+(0.14.1: JS now matches Python here).
 High-value accounts should use `"safe"` or `"finalized"`.
 
 **What this mode does not cover.** It's enforced by the signers that use it, not by the account or the vault, which
