@@ -251,9 +251,14 @@ export class Agent {
     this.store = store;
     this.backup = backup ?? null;
     // reserve-then-sign (0.12.0, optional): freshness from the chain instead of this device's own memory
+    // finality (0.13.0, from an independent review): "receipt" = N blocks on top (trusts the sequencer), "safe" = its
+    // batch is on the parent chain (Nitro's safe tag, minutes), "finalized" = that parent block is final (longer)
     this.freshness = freshness ? { registry: typeof freshness === "string" ? freshness : (freshness.registry ?? FRESHNESS_REGISTRY),
-      confirmations: Number(freshness.confirmations ?? 2) } : null;
+      confirmations: Number(freshness.confirmations ?? 2), finality: freshness.finality ?? "receipt",
+      timeoutMs: freshness.timeoutMs ?? null, pollMs: Number(freshness.pollMs ?? 3000) } : null;
     if (this.freshness && !this.freshness.registry) throw new Error("freshness: no FreshnessRegistry on this chain yet: pass { registry }");
+    if (this.freshness && !["receipt", "safe", "finalized"].includes(this.freshness.finality))
+      throw new Error('freshness.finality is "receipt", "safe" or "finalized"');
     this.relay = relay;
     this.agentId = agentId === undefined || agentId === null || agentId === "" ? null : Number(agentId);
     this.#phrase = phrase ?? null;
@@ -678,9 +683,12 @@ export class Agent {
   // blocks deep. A slot taken by another digest means another device got there first: only that digest may be sent,
   // from a device that holds it. Can't read the registry: nothing is signed (fail closed).
   // slots are per (owner, key chain, index, KEY) (0.12.1): a recovery's new key at the same index gets a fresh slot
-  async #reservation(index, key) {
+  async #reservation(index, key, blockTag = "latest") {
     const r = await this.rpc.call("eth_call", [{ to: this.freshness.registry,
-      data: "0x" + RESERVATION_SEL + word(this.address) + word(this.vault.vault) + word(index) + String(key).slice(2).toLowerCase().padStart(64, "0") }, "latest"]);
+      data: "0x" + RESERVATION_SEL + word(this.address) + word(this.vault.vault) + word(index) + String(key).slice(2).toLowerCase().padStart(64, "0") }, blockTag]);
+    // at a past block from before the registry existed there is no code: nothing is reserved there yet (the read at
+    // "latest", which every signing starts with, still fails closed on an unreadable registry)
+    if (r === "0x" && blockTag !== "latest") return { digest: "0x" + "0".repeat(64), deadline: 0n, empty: true };
     if (typeof r !== "string" || r.length < 2 + 64 * 3) throw new Error("couldn't read the FreshnessRegistry, so nothing was signed");
     return { digest: "0x" + r.slice(2, 66), deadline: BigInt("0x" + r.slice(66, 130)), empty: /^0x0{64}$/.test("0x" + r.slice(2, 66)) };
   }
@@ -693,12 +701,34 @@ export class Agent {
         throw new Error(now && !now.empty && now.digest.toLowerCase() !== String(digest).toLowerCase()
           ? `key #${BigInt(index) + 1n} was just reserved by another device for another call: this one was not sent` : `couldn't reserve key #${BigInt(index) + 1n}: ${e.message}`);
       });
-    for (let i = 0; i < 600; i++) {                                  // finality: N blocks on top of the reservation
-      if (Number(BigInt(await this.rpc.call("eth_blockNumber"))) >= r.block + this.freshness.confirmations) break;
-      await sleep(500);
+    void r;
+    await this.#settled(index, key, digest);
+  }
+  /**
+   * Waits until our reservation of key #index holds at the chosen finality, read from the registry AT that point of
+   * the chain: `confirmations` blocks below the head ("receipt"), or the chain's "safe" / "finalized" block. A reservation
+   * a reorg dropped never shows there; another device's shows its own digest. Either way, and on a timeout, it throws
+   * and nothing is sent: sending again later sends the same call (0.13.0: the old wait went on after 5 minutes anyway).
+   */
+  async #settled(index, key, digest) {
+    const f = this.freshness, want = String(digest).toLowerCase();
+    const limit = f.timeoutMs ?? (f.finality === "receipt" ? 5 * 60_000 : f.finality === "safe" ? 45 * 60_000 : 90 * 60_000);
+    const end = Date.now() + limit;
+    for (;;) {
+      let tag = f.finality;
+      if (f.finality === "receipt") {
+        const head = Number(BigInt(await this.rpc.call("eth_blockNumber")));
+        tag = "0x" + Math.max(0, head - f.confirmations).toString(16);
+      } else {
+        const b = await this.rpc.call("eth_getBlockByNumber", [f.finality, false]);
+        if (!b || b.number == null) throw new Error(`this RPC doesn't report "${f.finality}" blocks, so the reservation's finality can't be shown: nothing was sent`);
+      }
+      const at = await this.#reservation(index, key, tag);
+      if (!at.empty && at.digest.toLowerCase() === want) return;
+      if (!at.empty) throw new Error(`key #${BigInt(index) + 1n} is reserved for another call at the ${f.finality} point of the chain: nothing was sent`);
+      if (Date.now() + f.pollMs > end) throw new Error(`key #${BigInt(index) + 1n}'s reservation isn't ${f.finality === "receipt" ? `${f.confirmations} blocks deep` : f.finality} after ${limit >= 60_000 ? `${Math.round(limit / 60_000)} min` : `${Math.round(limit / 1000)} s`}: nothing was sent (try again later: it sends the same call)`);
+      await sleep(f.pollMs);
     }
-    const now = await this.#reservation(index, key);
-    if (now.digest.toLowerCase() !== String(digest).toLowerCase()) throw new Error(`key #${BigInt(index) + 1n}'s reservation didn't hold: nothing was sent`);
   }
   /** Where key #index stands in the FreshnessRegistry, against what this device holds. */
   async #checkSlot(index, key, kept) {
@@ -739,6 +769,7 @@ export class Agent {
       this.#write("pending.json", journal);                       // on disk before any node sees the signature
     }
     if (this.freshness && onChain !== "ours") await this.#reserve(a.index, a.key, kept.digest, kept.deadline);   // mined first
+    else if (this.freshness) await this.#settled(a.index, a.key, kept.digest);     // reserved earlier: final enough now?
     journal[slot] = { ...kept, sent: true };
     this.#write("pending.json", journal);
     await this.#saveBackup(true);                                  // and backed up before it leaves this device

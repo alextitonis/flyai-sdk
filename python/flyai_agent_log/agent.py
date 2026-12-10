@@ -310,7 +310,13 @@ class Agent:
             reg = freshness if isinstance(freshness, str) else ((freshness.get("registry") if isinstance(freshness, dict) else None) or FRESHNESS_REGISTRY)
             if not reg:
                 raise ValueError("freshness: no FreshnessRegistry on this chain yet: pass {'registry': ...}")
-            self.freshness = {"registry": reg, "confirmations": int((freshness.get("confirmations", 2) if isinstance(freshness, dict) else 2))}
+            o = freshness if isinstance(freshness, dict) else {}
+            # finality (0.13.0): "receipt" = N blocks on top (trusts the sequencer), "safe" = its batch is on the parent
+            # chain, "finalized" = that parent block is final
+            self.freshness = {"registry": reg, "confirmations": int(o.get("confirmations", 2)), "finality": o.get("finality", "receipt"),
+                              "timeout": o.get("timeout"), "poll": float(o.get("poll", 3))}
+            if self.freshness["finality"] not in ("receipt", "safe", "finalized"):
+                raise ValueError('freshness finality is "receipt", "safe" or "finalized"')
         self.backup = backup
         self.agent_id = None if agent_id in (None, "") else int(agent_id)
         self._phrase = phrase
@@ -344,10 +350,32 @@ class Agent:
         return json.loads(f.read_text("utf-8")) if f.exists() else fallback
 
     def _write_text(self, name: str, text: str):
+        """Atomic and on disk before it returns (0.13.0): a temporary file in the same folder, flushed (fsync), renamed
+        over the old one, then the folder flushed where the system allows it. A crash leaves the old file or the new one,
+        never half of either. Local storage: it can't tell a restored older copy of the folder from the latest one."""
         f = self._file(name)
-        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as h:
-            h.write(text)
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as h:
+                h.write(text)
+                h.flush()
+                os.fsync(h.fileno())
+            os.replace(tmp, f)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        try:
+            dfd = os.open(f.parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass                                       # Windows can't fsync a folder
 
     def _write(self, name: str, v):
         self._write_text(name, json.dumps(v, indent=2) + "\n")
@@ -791,12 +819,16 @@ class Agent:
 
     # ---- reserve-then-sign (0.12.0, flytrade/QUANTUM-RECORD-COMMITMENT.md): same rules as the JavaScript agent ----
     # slots are per (owner, key chain, index, KEY) (0.12.1): a recovery's new key at the same index gets a fresh slot
-    def _reservation(self, index: int, key: str) -> dict:
+    def _reservation(self, index: int, key: str, block_tag: str = "latest") -> dict:
         try:
             r = self.vault._rpc("eth_call", [{"to": self.freshness["registry"], "data": "0x" + _RESERVATION_SEL + _word(self.address)
-                                              + _word(self.vault.vault) + _word(int(index)) + key[2:].lower().rjust(64, "0")}, "latest"])
+                                              + _word(self.vault.vault) + _word(int(index)) + key[2:].lower().rjust(64, "0")}, block_tag])
         except Exception as e:
             raise RuntimeError(f"couldn't read the FreshnessRegistry, so nothing was signed ({e})")
+        # at a past block from before the registry existed there is no code: nothing is reserved there yet (the read at
+        # "latest", which every signing starts with, still fails closed on an unreadable registry)
+        if r == "0x" and block_tag != "latest":
+            return {"digest": "0x" + "0" * 64, "deadline": 0, "empty": True}
         if not isinstance(r, str) or len(r) < 2 + 64 * 3:
             raise RuntimeError("couldn't read the FreshnessRegistry, so nothing was signed")
         d = "0x" + r[2:66]
@@ -814,12 +846,36 @@ class Agent:
             if now and not now["empty"] and now["digest"].lower() != digest.lower():
                 raise RuntimeError(f"key #{int(index) + 1} was just reserved by another device for another call: this one was not sent")
             raise RuntimeError(f"couldn't reserve key #{int(index) + 1}: {e}")
-        for _ in range(600):                          # finality: N blocks on top of the reservation
-            if int(self.vault._rpc("eth_blockNumber", []), 16) >= r["block"] + self.freshness["confirmations"]:
-                break
-            time.sleep(0.5)
-        if self._reservation(index, key)["digest"].lower() != digest.lower():
-            raise RuntimeError(f"key #{int(index) + 1}'s reservation didn't hold: nothing was sent")
+        del r
+        self._settled(index, key, digest)
+
+    def _settled(self, index: int, key: str, digest: str) -> None:
+        """Waits until our reservation holds at the chosen finality, read from the registry AT that point of the chain
+        (N blocks below the head, or the "safe" / "finalized" block). A reservation a reorg dropped never shows there;
+        another device's shows its digest. Either way, and on a timeout, it raises and nothing is sent (0.13.0: the old
+        wait went on after 5 minutes anyway)."""
+        f, want = self.freshness, digest.lower()
+        limit = f["timeout"] or (300 if f["finality"] == "receipt" else 2700 if f["finality"] == "safe" else 5400)
+        end = time.time() + limit
+        while True:
+            tag = f["finality"]
+            if tag == "receipt":
+                head = int(self.vault._rpc("eth_blockNumber", []), 16)
+                tag = hex(max(0, head - f["confirmations"]))
+            else:
+                b = self.vault._rpc("eth_getBlockByNumber", [tag, False])
+                if not b or b.get("number") is None:
+                    raise RuntimeError(f"this RPC doesn't report \"{tag}\" blocks, so the reservation's finality can't be shown: nothing was sent")
+            at = self._reservation(index, key, tag)
+            if not at["empty"] and at["digest"].lower() == want:
+                return
+            if not at["empty"]:
+                raise RuntimeError(f"key #{int(index) + 1} is reserved for another call at the {f['finality']} point of the chain: nothing was sent")
+            if time.time() + f["poll"] > end:
+                depth = f"{f['confirmations']} blocks deep" if f["finality"] == "receipt" else f["finality"]
+                raise RuntimeError(f"key #{int(index) + 1}'s reservation isn't {depth} after {f"{round(limit / 60)} min" if limit >= 60 else f"{round(limit)} s"}: nothing was sent "
+                                   "(try again later: it sends the same call)")
+            time.sleep(f["poll"])
 
     def _check_slot(self, index: int, key: str, kept) -> str:
         slot = self._reservation(index, key)
@@ -861,7 +917,9 @@ class Agent:
             journal[slot] = kept
             self._write("pending.json", journal)          # on disk before any node sees the signature
         if self.freshness and on_chain != "ours":
-            self._reserve(a["index"], a["key"], kept["digest"], kept["deadline"])     # mined (and N blocks deep) before it leaves
+            self._reserve(a["index"], a["key"], kept["digest"], kept["deadline"])     # mined (and final enough) before it leaves
+        elif self.freshness:
+            self._settled(a["index"], a["key"], kept["digest"])                       # reserved earlier: final enough now?
         journal[slot] = {**kept, "sent": True}
         self._write("pending.json", journal)
         self._save_backup(True)                        # and backed up before it leaves this device

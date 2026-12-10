@@ -80,5 +80,20 @@ check("account: execute and cancel calldata", executeTx(A.account, { calls: ac, 
   check("fail closed: a signed call in the record can still be sent again from the other device", sD.canSign === true && /waiting/.test(sD.why), sD.why);
 }
 
+{
+  // 0.13.0: file writes are atomic and flushed: temp file + fsync + rename, nothing left behind
+  const { fileStore } = await import("./agent.js");
+  const { memoryStore } = await import("./agent-core.js");
+  const { mkdtempSync, readdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "flyai-store-"));
+  const st = fileStore(dir);
+  st.write("pending.json", "one\n"); st.write("pending.json", "two\n");
+  check("file store: the last write wins and no temporary file is left", st.read("pending.json") === "two\n" && readdirSync(dir).join() === "pending.json", readdirSync(dir).join());
+  let bad = false; try { new (await import("./agent-core.js")).Agent({ privateKey: V.cases[0].privateKey, store: memoryStore(), freshness: { finality: "soon" } }); } catch { bad = true; }
+  check("freshness.finality must be receipt, safe or finalized", bad);
+}
+
 console.log(failed ? `${failed} FAILED` : "all agent checks passed");
 process.exit(failed ? 1 : 0);

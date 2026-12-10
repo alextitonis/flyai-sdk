@@ -47,7 +47,7 @@ export interface AgentOptions {
   privateKey?: Hex; wallet?: WalletLike; phrase?: string; logSeed?: Hex; agentId?: number | string;
   store: Store; backup?: RecordBackup; /** account mode: the agent's assets live in its own Quantum Account */ account?: { factory: string } | string;
   /** reserve-then-sign (0.12.0): freshness from the FreshnessRegistry instead of this device's memory */
-  freshness?: { registry?: string; confirmations?: number } | string; rpc?: string; vault?: string; chainId?: number; server?: string; relay?: string;
+  freshness?: { registry?: string; confirmations?: number; finality?: "receipt" | "safe" | "finalized"; timeoutMs?: number; pollMs?: number } | string | boolean; rpc?: string; vault?: string; chainId?: number; server?: string; relay?: string;
 }
 export interface SwapQuote { from: string; to: string; amountIn: bigint; amountOut: bigint; amountOutText: string | null; minOut: bigint | null; fees: unknown; quote: unknown; at: number; appFee: { recipient: string; bps: number } | null }
 export interface AgentStatus {

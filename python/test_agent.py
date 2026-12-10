@@ -97,5 +97,18 @@ j = A._read("pending.json", {}); j[f"{rid}:3"] = {"key": _K3, "kind": "withdraw"
 D = _dev(); D.import_record(A.export_record())
 check("fail closed: a signed call in the record can still be sent again from the other device", D.record_state()["can_sign"] is True)
 
+# 0.13.0: file writes are atomic and flushed: temp file + fsync + replace, nothing left behind
+import os as _os
+_d = tempfile.mkdtemp()
+_a = _Agent(private_key=_pk, phrase=_phrase, state_dir=_d)
+_a._write_text("pending.json", "one\n"); _a._write_text("pending.json", "two\n")
+check("file store: the last write wins and no temporary file is left",
+      open(_os.path.join(_d, "pending.json"), encoding="utf-8").read() == "two\n" and _os.listdir(_d) == ["pending.json"])
+try:
+    _Agent(private_key=_pk, phrase=_phrase, state_dir=tempfile.mkdtemp(), freshness={"finality": "soon"}); _bad = False
+except ValueError:
+    _bad = True
+check("freshness finality must be receipt, safe or finalized", _bad)
+
 print(f"{failed} FAILED" if failed else "all agent checks passed")
 sys.exit(1 if failed else 0)

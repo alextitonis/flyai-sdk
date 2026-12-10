@@ -309,8 +309,8 @@ a recovery, or, only if you are sure, `trustCurrentKey()`.
 
 **Reserve then sign (0.12.0, optional).** For accounts where a second device should be able to sign without the
 first one's record, turn on `freshness`. Before signing with key #i, the agent reserves the digest it's about to sign in
-the FreshnessRegistry, from its own wallet, and the signature leaves only once that reservation is `confirmations`
-blocks deep. Each slot is write-once: if two devices race, the chain picks one and the other signs nothing. A device
+the FreshnessRegistry, from its own wallet, and the signature leaves only once that reservation is final enough
+(`finality`, below). Each slot is write-once: if two devices race, the chain picks one and the other signs nothing. A device
 that finds the slot taken can only send the call named there (if it holds it). If the registry can't be read, nothing
 is signed. Every action becomes two transactions (the reservation, then the call). A slot is per key, so a recovery's
 new key at the same index starts with a free slot (0.12.1; 0.12.0's registry kept one slot per index, and a reservation
@@ -318,8 +318,32 @@ for the old key would have outlived the recovery). The registry on Robinhood Cha
 `0xd9f75599CAaE8eD8F7dAd216CB989C35F64c00F8` (upgrades only through the same 30-day timelock as the vault).
 
 ```js
-new Agent({ ..., freshness: true })     // or { confirmations: 2 }; Python: freshness=True
+new Agent({ ..., freshness: true })                          // default: finality "receipt", 2 blocks
+new Agent({ ..., freshness: { finality: "safe" } })          // Python: freshness={"finality": "safe"}
 ```
+
+`finality` (0.13.0) says when a reservation counts. The agent reads the slot at that point of the chain and sends only
+once its own digest shows there:
+
+| `finality` | Read at | Robinhood Chain, measured 12-09 | Trusts |
+|---|---|---|---|
+| `"receipt"` (default) | `confirmations` blocks below the head | seconds | the sequencer: it could still drop or reorder the reservation |
+| `"safe"` | the chain's `safe` block: the batch is on the parent chain | 7 to 13 min | the parent chain not reorganising |
+| `"finalized"` | the chain's `finalized` block | 14 to 20 min | nothing beyond the parent chain's finality |
+
+A reservation a reorg dropped never shows at that point, and another device's shows its own digest. Either way, and
+after `timeoutMs` (5, 45 or 90 minutes by default), the call is not sent; sending again later sends the same call.
+High-value accounts should use `"safe"` or `"finalized"`.
+
+**What this mode does not cover.** It's enforced by the signers that use it, not by the account or the vault, which
+don't read the registry. A device that doesn't use it (an older SDK, the fly.ai web app, another wallet) can sign without
+reserving, so every signer of an account has to use it for the guarantee to hold. Only enforcement in the account
+itself would close that; it isn't built.
+
+**Storage.** The journal, the record and the phrase file are written atomically (0.13.0): a temporary file in the same
+folder, flushed to disk, then renamed over the old one, so a crash leaves the old file or the new one, never half of
+either. That is a guarantee about this device's disk only. It can't tell a restored older copy of the folder from the
+latest one; that's what fail-closed restoring and the registry are for.
 
 `flyaiBackup()` keeps only the sealed record on fly.ai's server (it can't read it), and only the vault owner's wallet can
 replace it: each upload is signed. Any other place works too: `backup` is just `{ save(blob), load() }`. If a backup is

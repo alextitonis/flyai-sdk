@@ -15,7 +15,7 @@
  * ONE KEY SIGNS ONE MESSAGE. Every signed vault call is written to the journal (stateDir/pending.json) BEFORE any node
  * sees it. If it doesn't get mined, the same call is sent again; a different one is never signed with that key.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { Agent as CoreAgent, flyaiBackup } from "./agent-core.js";
 import { FACTORY } from "./account.js";
@@ -23,12 +23,23 @@ import { RPC } from "./vault.js";
 
 export * from "./agent-core.js";
 
-/** Files under `dir`, created 0600. */
+/**
+ * Files under `dir`, created 0600. A write is atomic and on disk before it returns (0.13.0, from an independent review):
+ * the text goes to a temporary file in the same folder, is flushed (fsync), then renamed over the old file, and the
+ * folder is flushed too where the system allows it. A crash leaves the old file or the new one, never half of either.
+ * This is local storage: it can't tell a restored older copy of the folder from the latest one.
+ */
 export function fileStore(dir = ".flyai-agent") {
   const file = (name) => { mkdirSync(dir, { recursive: true }); return join(dir, name); };
   return {
     read: (name) => { const f = file(name); return existsSync(f) ? readFileSync(f, "utf8") : null; },
-    write: (name, text) => writeFileSync(file(name), text, { mode: 0o600 }),
+    write: (name, text) => {
+      const f = file(name), tmp = `${f}.${process.pid}.${Date.now()}.tmp`;
+      const fd = openSync(tmp, "w", 0o600);
+      try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
+      renameSync(tmp, f);
+      try { const d = openSync(dir, "r"); try { fsyncSync(d); } finally { closeSync(d); } } catch { /* Windows can't fsync a folder */ }
+    },
     where: (name) => file(name),
   };
 }
