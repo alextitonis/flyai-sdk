@@ -21,6 +21,10 @@ Amounts are decimal strings in token units ("1.5") or ints in base units.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
+import errno
+import math
+import secrets
 import json
 import os
 import time
@@ -313,8 +317,15 @@ class Agent:
             o = freshness if isinstance(freshness, dict) else {}
             # finality (0.13.0): "receipt" = N blocks on top (trusts the sequencer), "safe" = its batch is on the parent
             # chain, "finalized" = that parent block is final
-            self.freshness = {"registry": reg, "confirmations": int(o.get("confirmations", 2)), "finality": o.get("finality", "receipt"),
-                              "timeout": o.get("timeout"), "poll": float(o.get("poll", 3))}
+            c, t, p = o.get("confirmations", 2), o.get("timeout"), o.get("poll", 3)
+            # 0.14.0 (phase 4 review): settings checked, not coerced
+            if isinstance(c, bool) or not isinstance(c, int) or c < 0:
+                raise ValueError("freshness confirmations is a whole number, 0 or more")
+            if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or p <= 0:
+                raise ValueError("freshness poll is a number of seconds above 0")
+            if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t <= 0):
+                raise ValueError("freshness timeout is a number of seconds above 0 (or leave it out)")
+            self.freshness = {"registry": reg, "confirmations": c, "finality": o.get("finality", "receipt"), "timeout": t, "poll": float(p)}
             if self.freshness["finality"] not in ("receipt", "safe", "finalized"):
                 raise ValueError('freshness finality is "receipt", "safe" or "finalized"')
         self.backup = backup
@@ -353,14 +364,23 @@ class Agent:
         """Atomic and on disk before it returns (0.13.0): a temporary file in the same folder, flushed (fsync), renamed
         over the old one, then the folder flushed where the system allows it. A crash leaves the old file or the new one,
         never half of either. Local storage: it can't tell a restored older copy of the folder from the latest one."""
+        # 0.14.0 (phase 4 review): a temp name of its own, created exclusively, every byte written (a short write is
+        # continued), and only "this system can't flush a folder" is ignored
         f = self._file(name)
-        tmp = f.with_name(f"{f.name}.{os.getpid()}.{time.time_ns()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+        data = text.encode("utf-8")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as h:
-                h.write(text)
-                h.flush()
-                os.fsync(h.fileno())
+            try:
+                view = memoryview(data)
+                while view:
+                    n = os.write(fd, view)
+                    if n <= 0:
+                        raise OSError(f"couldn't write {f}")
+                    view = view[n:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             os.replace(tmp, f)
         except BaseException:
             try:
@@ -370,12 +390,15 @@ class Agent:
             raise
         try:
             dfd = os.open(f.parent, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
-        except OSError:
-            pass                                       # Windows can't fsync a folder
+        except (PermissionError, IsADirectoryError):
+            return                                     # Windows can't open a folder to flush it
+        try:
+            os.fsync(dfd)
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP, errno.EACCES, errno.EPERM):
+                raise
+        finally:
+            os.close(dfd)
 
     def _write(self, name: str, v):
         self._write_text(name, json.dumps(v, indent=2) + "\n")
@@ -854,28 +877,11 @@ class Agent:
         (N blocks below the head, or the "safe" / "finalized" block). A reservation a reorg dropped never shows there;
         another device's shows its digest. Either way, and on a timeout, it raises and nothing is sent (0.13.0: the old
         wait went on after 5 minutes anyway)."""
-        f, want = self.freshness, digest.lower()
-        limit = f["timeout"] or (300 if f["finality"] == "receipt" else 2700 if f["finality"] == "safe" else 5400)
-        end = time.time() + limit
-        while True:
-            tag = f["finality"]
-            if tag == "receipt":
-                head = int(self.vault._rpc("eth_blockNumber", []), 16)
-                tag = hex(max(0, head - f["confirmations"]))
-            else:
-                b = self.vault._rpc("eth_getBlockByNumber", [tag, False])
-                if not b or b.get("number") is None:
-                    raise RuntimeError(f"this RPC doesn't report \"{tag}\" blocks, so the reservation's finality can't be shown: nothing was sent")
-            at = self._reservation(index, key, tag)
-            if not at["empty"] and at["digest"].lower() == want:
-                return
-            if not at["empty"]:
-                raise RuntimeError(f"key #{int(index) + 1} is reserved for another call at the {f['finality']} point of the chain: nothing was sent")
-            if time.time() + f["poll"] > end:
-                depth = f"{f['confirmations']} blocks deep" if f["finality"] == "receipt" else f["finality"]
-                raise RuntimeError(f"key #{int(index) + 1}'s reservation isn't {depth} after {f"{round(limit / 60)} min" if limit >= 60 else f"{round(limit)} s"}: nothing was sent "
-                                   "(try again later: it sends the same call)")
-            time.sleep(f["poll"])
+        f = self.freshness
+        settle_wait(finality=f["finality"], confirmations=f["confirmations"], poll=f["poll"], timeout=f["timeout"], digest=digest,
+                    key_no=int(index) + 1, head=lambda: int(self.vault._rpc("eth_blockNumber", []), 16),
+                    has_tag=lambda tag: bool((b := self.vault._rpc("eth_getBlockByNumber", [tag, False])) and b.get("number") is not None),
+                    reservation=lambda tag: self._reservation(index, key, tag))
 
     def _check_slot(self, index: int, key: str, kept) -> str:
         slot = self._reservation(index, key)
@@ -1067,3 +1073,48 @@ def agent_tools(agent: Agent) -> list[dict]:
          lambda i: agent.record_trade(**{k: v for k, v in i.items() if k in ("symbol", "side", "qty", "usd", "price", "tx")})),
     ]
     return [{"name": n, "description": d, "input_schema": s, "run": (lambda f: lambda i=None: _plain(f(i or {})))(f)} for n, d, s, f in tools]
+
+
+def settle_wait(*, finality: str, confirmations: int, poll: float, timeout, digest: str, key_no: int, head, has_tag, reservation,
+                now=time.time, wait=time.sleep) -> None:
+    """The finality wait of reserve-then-sign (0.13.0; a hard deadline since 0.14.0, phase 4 review): until our digest
+    holds in the registry at the chosen point of the chain. Raises, and nothing is sent, on another digest there, on a
+    chain point the RPC doesn't report, or at the deadline, which a slow RPC can't stretch: an answer after it doesn't
+    count. Module-level for tests; the chain reads are passed in."""
+    want = digest.lower()
+    limit = timeout or (300 if finality == "receipt" else 2700 if finality == "safe" else 5400)
+    end = now() + limit
+    depth = f"{confirmations} blocks deep" if finality == "receipt" else finality
+    took = f"{round(limit / 60)} min" if limit >= 60 else f"{round(limit)} s" if limit >= 10 else f"{limit:.1f} s"
+
+    def late():
+        return RuntimeError(f"key #{key_no}'s reservation isn't {depth} after {took}: nothing was sent (try again later: it sends the same call)")
+
+    def in_time(fn, *a):
+        left = end - now()
+        if left <= 0:
+            raise late()
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            return ex.submit(fn, *a).result(timeout=left)
+        except concurrent.futures.TimeoutError:
+            raise late() from None
+        finally:
+            ex.shutdown(wait=False)
+
+    while True:
+        tag = finality
+        if finality == "receipt":
+            tag = hex(max(0, in_time(head) - confirmations))
+        elif not in_time(has_tag, finality):
+            raise RuntimeError(f"this RPC doesn't report \"{finality}\" blocks, so the reservation's finality can't be shown: nothing was sent")
+        at = in_time(reservation, tag)
+        if now() > end:
+            raise late()
+        if not at["empty"] and at["digest"].lower() == want:
+            return
+        if not at["empty"]:
+            raise RuntimeError(f"key #{key_no} is reserved for another call at the {finality} point of the chain: nothing was sent")
+        if now() + poll > end:
+            raise late()
+        wait(poll)

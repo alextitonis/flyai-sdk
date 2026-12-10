@@ -3,6 +3,7 @@ and tools. Needs eth-account (pip install flyai-agent-log[agent]); without it, s
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 try:
@@ -71,6 +72,7 @@ check("account: execute and cancel calldata", execute_tx(AV["account"], ac, int(
 
 # 0.11.0 fail closed: a restored record lets a device send a signed call it brings again, never sign a new one
 import tempfile
+import time
 from flyai_agent_log.agent import Agent as _Agent
 from flyai_agent_log.agent import open_record as _open, seal_record as _seal
 from flyai_agent_log.vault import new_phrase as _new_phrase
@@ -109,6 +111,48 @@ try:
 except ValueError:
     _bad = True
 check("freshness finality must be receipt, safe or finalized", _bad)
+
+# 0.14.0 (phase 4 review): settings checked, a hard finality deadline, hardened file writes
+from flyai_agent_log.agent import settle_wait as _sw
+def _mk(fr):
+    try:
+        _Agent(private_key=_pk, phrase=_phrase, state_dir=tempfile.mkdtemp(), freshness=fr); return "ok"
+    except ValueError as e:
+        return str(e)
+check("freshness settings: negative or fractional confirmations, zero/infinite poll, bad timeout are refused",
+      "confirmations" in _mk({"confirmations": -1}) and "confirmations" in _mk({"confirmations": 1.5}) and "poll" in _mk({"poll": 0})
+      and "poll" in _mk({"poll": float("inf")}) and "timeout" in _mk({"timeout": -5}) and "timeout" in _mk({"timeout": "60"})
+      and _mk({"confirmations": 0, "poll": 0.01, "timeout": 1}) == "ok")
+_D, _O, _E = "0x" + "ab" * 32, "0x" + "cd" * 32, "0x" + "00" * 32
+def _run(**o):
+    a = dict(finality="receipt", confirmations=2, poll=0.02, timeout=1, digest=_D, key_no=4, head=lambda: 100, has_tag=lambda t: True,
+             reservation=lambda t: {"digest": _D, "empty": False})
+    a.update(o)
+    try:
+        _sw(**a); return "ok"
+    except RuntimeError as e:
+        return str(e)
+check("finality: our digest at the point: settled", _run() == "ok")
+check("finality: another digest there: refused", "another call" in _run(reservation=lambda t: {"digest": _O, "empty": False}))
+check("finality: not there before the deadline: refused", "isn't 2 blocks deep" in _run(timeout=0.12, reservation=lambda t: {"digest": _E, "empty": True}))
+_t0 = time.time()
+_slow = _run(timeout=0.15, head=lambda: (time.sleep(5), 100)[1])
+check("finality: a slow RPC can't hold the wait past the deadline", "isn't 2 blocks deep" in _slow and time.time() - _t0 < 1, f"{_slow} {time.time() - _t0:.2f}s")
+_clock = [0.0]
+def _late_res(t):
+    _clock[0] = 500.0; return {"digest": _D, "empty": False}
+check("finality: our digest read only after the deadline doesn't count", "isn't 2 blocks deep" in _run(timeout=100, now=lambda: _clock[0], reservation=_late_res))
+check("finality: a chain point the RPC doesn't report: refused", "doesn't report" in _run(finality="safe", has_tag=lambda t: False))
+_d2 = tempfile.mkdtemp()
+_b = _Agent(private_key=_pk, phrase=_phrase, state_dir=_d2)
+_big = "x" * 3_000_000 + "\n"
+_b._write_text("big.json", _big)
+check("file store: a large write lands whole", open(_os.path.join(_d2, "big.json"), encoding="utf-8").read() == _big and _os.listdir(_d2) == ["big.json"])
+import threading as _th
+_ts = [_th.Thread(target=_b._write_text, args=("race.json", f"writer {i}\n")) for i in range(4)]
+[x.start() for x in _ts]; [x.join() for x in _ts]
+check("file store: concurrent writers each use their own temp file; one whole value wins, none left behind",
+      open(_os.path.join(_d2, "race.json"), encoding="utf-8").read() in [f"writer {i}\n" for i in range(4)] and sorted(_os.listdir(_d2)) == ["big.json", "race.json"])
 
 print(f"{failed} FAILED" if failed else "all agent checks passed")
 sys.exit(1 if failed else 0)

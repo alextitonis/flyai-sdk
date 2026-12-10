@@ -259,6 +259,13 @@ export class Agent {
     if (this.freshness && !this.freshness.registry) throw new Error("freshness: no FreshnessRegistry on this chain yet: pass { registry }");
     if (this.freshness && !["receipt", "safe", "finalized"].includes(this.freshness.finality))
       throw new Error('freshness.finality is "receipt", "safe" or "finalized"');
+    // 0.14.0 (phase 4 review): settings checked, not coerced
+    if (this.freshness) {
+      const { confirmations: c, timeoutMs: t, pollMs: p } = this.freshness;
+      if (!Number.isSafeInteger(c) || c < 0) throw new Error("freshness.confirmations is a whole number, 0 or more");
+      if (!(Number.isFinite(p) && p > 0)) throw new Error("freshness.pollMs is a number of milliseconds above 0");
+      if (t !== null && !(typeof t === "number" && Number.isFinite(t) && t > 0)) throw new Error("freshness.timeoutMs is a number of milliseconds above 0 (or leave it out)");
+    }
     this.relay = relay;
     this.agentId = agentId === undefined || agentId === null || agentId === "" ? null : Number(agentId);
     this.#phrase = phrase ?? null;
@@ -711,24 +718,11 @@ export class Agent {
    * and nothing is sent: sending again later sends the same call (0.13.0: the old wait went on after 5 minutes anyway).
    */
   async #settled(index, key, digest) {
-    const f = this.freshness, want = String(digest).toLowerCase();
-    const limit = f.timeoutMs ?? (f.finality === "receipt" ? 5 * 60_000 : f.finality === "safe" ? 45 * 60_000 : 90 * 60_000);
-    const end = Date.now() + limit;
-    for (;;) {
-      let tag = f.finality;
-      if (f.finality === "receipt") {
-        const head = Number(BigInt(await this.rpc.call("eth_blockNumber")));
-        tag = "0x" + Math.max(0, head - f.confirmations).toString(16);
-      } else {
-        const b = await this.rpc.call("eth_getBlockByNumber", [f.finality, false]);
-        if (!b || b.number == null) throw new Error(`this RPC doesn't report "${f.finality}" blocks, so the reservation's finality can't be shown: nothing was sent`);
-      }
-      const at = await this.#reservation(index, key, tag);
-      if (!at.empty && at.digest.toLowerCase() === want) return;
-      if (!at.empty) throw new Error(`key #${BigInt(index) + 1n} is reserved for another call at the ${f.finality} point of the chain: nothing was sent`);
-      if (Date.now() + f.pollMs > end) throw new Error(`key #${BigInt(index) + 1n}'s reservation isn't ${f.finality === "receipt" ? `${f.confirmations} blocks deep` : f.finality} after ${limit >= 60_000 ? `${Math.round(limit / 60_000)} min` : `${Math.round(limit / 1000)} s`}: nothing was sent (try again later: it sends the same call)`);
-      await sleep(f.pollMs);
-    }
+    const f = this.freshness;
+    return settleWait({ finality: f.finality, confirmations: f.confirmations, pollMs: f.pollMs, timeoutMs: f.timeoutMs, digest, keyNo: BigInt(index) + 1n,
+      head: async () => Number(BigInt(await this.rpc.call("eth_blockNumber"))),
+      hasTag: async (tag) => { const b = await this.rpc.call("eth_getBlockByNumber", [tag, false]); return !!b && b.number != null; },
+      reservation: (tag) => this.#reservation(index, key, tag) });
   }
   /** Where key #index stands in the FreshnessRegistry, against what this device holds. */
   async #checkSlot(index, key, kept) {
@@ -956,4 +950,35 @@ export function agentTools(agent) {
       run: (t) => agent.recordTrade(t) },
   ];
   return tools.map((t) => ({ ...t, run: async (input = {}) => plain(await t.run(input)) }));
+}
+
+/**
+ * The finality wait of reserve-then-sign (0.13.0; a hard deadline since 0.14.0, phase 4 review): until our digest holds
+ * in the registry at the chosen point of the chain. Throws, and nothing is sent, on another digest there, on a chain
+ * point the RPC doesn't report, or at the deadline, which a slow RPC can't stretch: an answer after it doesn't count.
+ * Exported for tests; the chain reads are passed in.
+ */
+export async function settleWait({ finality, confirmations, pollMs, timeoutMs, digest, keyNo, head, hasTag, reservation, now = Date.now, wait = sleep }) {
+  const want = String(digest).toLowerCase();
+  const limit = timeoutMs ?? (finality === "receipt" ? 5 * 60_000 : finality === "safe" ? 45 * 60_000 : 90 * 60_000);
+  const end = now() + limit;
+  const late = () => new Error(`key #${keyNo}'s reservation isn't ${finality === "receipt" ? `${confirmations} blocks deep` : finality} after ${limit >= 60_000 ? `${Math.round(limit / 60_000)} min` : limit >= 10_000 ? `${Math.round(limit / 1000)} s` : `${(limit / 1000).toFixed(1)} s`}: nothing was sent (try again later: it sends the same call)`);
+  const inTime = async (p) => {
+    const left = end - now();
+    if (left <= 0) throw late();
+    let timer;
+    try { return await Promise.race([p, new Promise((_, no) => { timer = setTimeout(() => no(late()), left); })]); }
+    finally { clearTimeout(timer); }
+  };
+  for (;;) {
+    let tag = finality;
+    if (finality === "receipt") tag = "0x" + Math.max(0, (await inTime(head())) - confirmations).toString(16);
+    else if (!(await inTime(hasTag(finality)))) throw new Error(`this RPC doesn't report "${finality}" blocks, so the reservation's finality can't be shown: nothing was sent`);
+    const at = await inTime(reservation(tag));
+    if (now() > end) throw late();
+    if (!at.empty && at.digest.toLowerCase() === want) return;
+    if (!at.empty) throw new Error(`key #${keyNo} is reserved for another call at the ${finality} point of the chain: nothing was sent`);
+    if (now() + pollMs > end) throw late();
+    await wait(pollMs);
+  }
 }

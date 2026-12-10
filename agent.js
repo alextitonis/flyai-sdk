@@ -15,7 +15,8 @@
  * ONE KEY SIGNS ONE MESSAGE. Every signed vault call is written to the journal (stateDir/pending.json) BEFORE any node
  * sees it. If it doesn't get mined, the same call is sent again; a different one is never signed with that key.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { Agent as CoreAgent, flyaiBackup } from "./agent-core.js";
 import { FACTORY } from "./account.js";
@@ -34,11 +35,26 @@ export function fileStore(dir = ".flyai-agent") {
   return {
     read: (name) => { const f = file(name); return existsSync(f) ? readFileSync(f, "utf8") : null; },
     write: (name, text) => {
-      const f = file(name), tmp = `${f}.${process.pid}.${Date.now()}.tmp`;
-      const fd = openSync(tmp, "w", 0o600);
-      try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-      renameSync(tmp, f);
-      try { const d = openSync(dir, "r"); try { fsyncSync(d); } finally { closeSync(d); } } catch { /* Windows can't fsync a folder */ }
+      // 0.14.0 (phase 4 review): a temp name of its own, created exclusively ("wx"), every byte written (a short write
+      // is continued), and only "this system can't flush a folder" is ignored
+      const f = file(name), tmp = `${f}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+      const buf = Buffer.from(text, "utf8");
+      const fd = openSync(tmp, "wx", 0o600);
+      try {
+        try {
+          for (let off = 0; off < buf.length;) {
+            const n = writeSync(fd, buf, off, buf.length - off);
+            if (n <= 0) throw new Error(`couldn't write ${f}`);
+            off += n;
+          }
+          fsyncSync(fd);
+        } finally { closeSync(fd); }
+        renameSync(tmp, f);
+      } catch (e) { try { unlinkSync(tmp); } catch { /* already gone */ } throw e; }
+      let d = null;
+      try { d = openSync(dir, "r"); fsyncSync(d); }
+      catch (e) { if (!["EISDIR", "EPERM", "EACCES", "EINVAL", "ENOTSUP", "EBADF"].includes(e?.code)) throw e; }   // Windows: no folder flush
+      finally { if (d !== null) closeSync(d); }
     },
     where: (name) => file(name),
   };

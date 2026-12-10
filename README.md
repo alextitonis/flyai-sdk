@@ -333,16 +333,21 @@ once its own digest shows there:
 
 A reservation a reorg dropped never shows at that point, and another device's shows its own digest. Either way, and
 after `timeoutMs` (5, 45 or 90 minutes by default), the call is not sent; sending again later sends the same call.
+The deadline is a hard one (0.14.0): a slow RPC can't hold the wait past it, and a reading that comes back after it
+doesn't count. `confirmations` must be a whole number (0 or more), `pollMs` and `timeoutMs` positive numbers; anything
+else is refused when the agent is made, not quietly rounded.
 High-value accounts should use `"safe"` or `"finalized"`.
 
 **What this mode does not cover.** It's enforced by the signers that use it, not by the account or the vault, which
-don't read the registry. A device that doesn't use it (an older SDK, the fly.ai web app, another wallet) can sign without
-reserving, so every signer of an account has to use it for the guarantee to hold. Only enforcement in the account
-itself would close that; it isn't built.
+don't read the registry. A device that doesn't use it (an SDK before 0.12.0, another wallet) can sign without
+reserving, so every signer of an account has to use it for the guarantee to hold. The fly.ai web app reserves the same
+way since 2026-12-10, and keeps the unsigned call on fly.ai's server first, so another device can finish exactly that
+call. Only enforcement in the account itself would close the gap for signers that don't take part; it isn't built.
 
 **Storage.** The journal, the record and the phrase file are written atomically (0.13.0): a temporary file in the same
 folder, flushed to disk, then renamed over the old one, so a crash leaves the old file or the new one, never half of
-either. That is a guarantee about this device's disk only. It can't tell a restored older copy of the folder from the
+either. Since 0.14.0 each write uses its own temporary file, created exclusively, writes every byte (a short write is
+continued), and ignores a failed folder flush only where the system can't flush a folder. That is a guarantee about this device's disk only. It can't tell a restored older copy of the folder from the
 latest one; that's what fail-closed restoring and the registry are for.
 
 `flyaiBackup()` keeps only the sealed record on fly.ai's server (it can't read it), and only the vault owner's wallet can
@@ -426,7 +431,9 @@ the fee after the free month), 403 the agent is banned, 409 that day was already
 - **Pavlo Tvardovskyi ([@pipavlo82](https://github.com/pipavlo82)), Independent Security Review** of the ERC-8553
   one-time keys and this package's signer: an independent reproduction of the test vectors, a model of the key-chain
   and signing-record lifecycle, and a review of restoring records on another device, which led to the fail-closed rule
-  in 0.11.0 (a restored record can resend a signed call, never sign a new one) and to the optional reserve-then-sign
-  mode in 0.12.0. Reviews are scoped to what they ran; they are not an audit of deployed contracts.
+  in 0.11.0 (a restored record can resend a signed call, never sign a new one), to the optional reserve-then-sign
+  mode in 0.12.0, to finality-aware reservations in 0.13.0, and to the hard deadline, checked settings and hardened
+  writes in 0.14.0 (with reserve-then-sign in the fly.ai web app and a contract path that uses up a stuck call with its
+  own signature). Reviews are scoped to what they ran; they are not an audit of deployed contracts.
 
 MIT license.

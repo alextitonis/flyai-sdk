@@ -95,5 +95,43 @@ check("account: execute and cancel calldata", executeTx(A.account, { calls: ac, 
   check("freshness.finality must be receipt, safe or finalized", bad);
 }
 
+{
+  // 0.14.0 (phase 4 review): settings checked, a hard finality deadline, hardened file writes
+  const { Agent: Core, memoryStore, settleWait } = await import("./agent-core.js");
+  const mk = (fr) => { try { new Core({ privateKey: V.cases[0].privateKey, store: memoryStore(), freshness: fr }); return "ok"; } catch (e) { return e.message; } };
+  check("freshness settings: negative or fractional confirmations, zero/infinite poll, bad timeout are refused",
+    /confirmations/.test(mk({ confirmations: -1 })) && /confirmations/.test(mk({ confirmations: 1.5 })) && /pollMs/.test(mk({ pollMs: 0 }))
+      && /pollMs/.test(mk({ pollMs: Infinity })) && /timeoutMs/.test(mk({ timeoutMs: -5 })) && /timeoutMs/.test(mk({ timeoutMs: "60000" }))
+      && mk({ confirmations: 0, pollMs: 10, timeoutMs: 1000 }) === "ok");
+  const D = "0x" + "ab".repeat(32), OTHER = "0x" + "cd".repeat(32), E = "0x" + "00".repeat(32);
+  const base = { finality: "receipt", confirmations: 2, pollMs: 20, digest: D, keyNo: 4n, head: async () => 100, hasTag: async () => true };
+  const res = (d) => async () => ({ digest: d, empty: d === E });
+  const run = (o) => settleWait({ ...base, ...o }).then(() => "ok", (e) => e.message);
+  check("finality: our digest at the point: settled", (await run({ timeoutMs: 1000, reservation: res(D) })) === "ok");
+  check("finality: another digest there: refused", /another call/.test(await run({ timeoutMs: 1000, reservation: res(OTHER) })));
+  check("finality: not there before the deadline: refused", /isn't 2 blocks deep/.test(await run({ timeoutMs: 120, reservation: res(E) })));
+  const t0 = Date.now();
+  const slow = await run({ timeoutMs: 150, head: () => new Promise((r) => setTimeout(() => r(100), 5_000)), reservation: res(D) });
+  check("finality: a slow RPC can't hold the wait past the deadline", /isn't 2 blocks deep/.test(slow) && Date.now() - t0 < 1_000, `${slow} ${Date.now() - t0} ms`);
+  let clock = 0;
+  const lateMatch = await settleWait({ ...base, timeoutMs: 100, now: () => clock, reservation: async () => { clock = 500; return { digest: D, empty: false }; } })
+    .then(() => "ok", (e) => e.message);
+  check("finality: our digest read only after the deadline doesn't count", /isn't 2 blocks deep/.test(lateMatch), lateMatch);
+  check("finality: a chain point the RPC doesn't report: refused", /doesn't report "safe"/.test(await run({ finality: "safe", timeoutMs: 1000, hasTag: async () => false, reservation: res(D) })));
+
+  const { fileStore } = await import("./agent.js");
+  const fs = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = fs.mkdtempSync(join(tmpdir(), "flyai-store2-"));
+  const st = fileStore(dir);
+  const big = "x".repeat(3_000_000) + "\n";
+  st.write("big.json", big);
+  check("file store: a large write lands whole", st.read("big.json") === big && fs.readdirSync(dir).join() === "big.json");
+  await Promise.all([0, 1, 2, 3].map(async (i) => st.write("race.json", `writer ${i}\n`)));
+  check("file store: concurrent writers each use their own temp file; one whole value wins, none left behind",
+    /^writer [0-3]\n$/.test(st.read("race.json")) && fs.readdirSync(dir).sort().join() === "big.json,race.json", fs.readdirSync(dir).join());
+}
+
 console.log(failed ? `${failed} FAILED` : "all agent checks passed");
 process.exit(failed ? 1 : 0);

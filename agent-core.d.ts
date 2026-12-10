@@ -116,3 +116,10 @@ export interface AgentTool { name: string; description: string; input_schema: { 
 export declare function agentTools(agent: Agent): AgentTool[];
 /** FreshnessRegistry on Robinhood Chain */
 export declare const FRESHNESS_REGISTRY: string;
+
+/** The finality wait of reserve-then-sign with its chain reads passed in (0.14.0: a hard deadline). Exported for tests. */
+export function settleWait(o: {
+  finality: "receipt" | "safe" | "finalized"; confirmations: number; pollMs: number; timeoutMs: number | null; digest: string; keyNo: bigint;
+  head: () => Promise<number>; hasTag: (tag: string) => Promise<boolean>;
+  reservation: (tag: string) => Promise<{ digest: string; empty: boolean }>; now?: () => number; wait?: (ms: number) => Promise<void>;
+}): Promise<void>;
