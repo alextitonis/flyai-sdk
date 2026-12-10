@@ -108,6 +108,9 @@ check("account: execute and cancel calldata", executeTx(A.account, { calls: ac, 
       && /pollMs/.test(mk({ pollMs: null })) && mk({}) === "ok");
   check("freshness settings: finality null is refused, confirmations above 2^53-1 too (both as in Python, 0.14.2)",
     /finality/.test(mk({ finality: null })) && /confirmations/.test(mk({ confirmations: 2 ** 53 })) && mk({ confirmations: 2 ** 53 - 1 }) === "ok");
+  check("freshness.fromBlock: a block number, 0 or more; the default registry starts at its own first block",
+    /fromBlock/.test(mk({ fromBlock: -1 })) && /fromBlock/.test(mk({ fromBlock: "5" })) && mk({ fromBlock: 0 }) === "ok"
+      && new Core({ privateKey: V.cases[0].privateKey, store: memoryStore(), freshness: {} }).freshness.fromBlock === 134_129_249);
   const on = new Core({ privateKey: V.cases[0].privateKey, store: memoryStore(), freshness: {} });
   check("freshness: {} switches the mode on with the defaults (as {} in Python)", on.freshness?.finality === "receipt" && on.freshness.confirmations === 2);
   const D = "0x" + "ab".repeat(32), OTHER = "0x" + "cd".repeat(32), E = "0x" + "00".repeat(32);

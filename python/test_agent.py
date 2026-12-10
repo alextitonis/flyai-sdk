@@ -128,8 +128,10 @@ check("freshness settings: numbers given as strings are refused, not converted (
       and "poll" in _mk({"poll": None}) and _mk({}) == "ok")
 check("freshness settings: finality None is refused, confirmations above 2^53-1 too (both as in JS, 0.14.2)",
       "finality" in _mk({"finality": None}) and "confirmations" in _mk({"confirmations": 2**53}) and _mk({"confirmations": 2**53 - 1}) == "ok")
+check("freshness from_block: a block number, 0 or more; the default registry starts at its own first block",
+      "from_block" in _mk({"from_block": -1}) and "from_block" in _mk({"from_block": "5"}) and _mk({"from_block": 0}) == "ok")
 _on = _Agent(private_key=_pk, phrase=_phrase, state_dir=tempfile.mkdtemp(), freshness={})
-check("freshness={} switches the mode on with the defaults (as {} in JS)", _on.freshness is not None and _on.freshness["finality"] == "receipt" and _on.freshness["confirmations"] == 2)
+check("freshness={} switches the mode on with the defaults (as {} in JS)", _on.freshness is not None and _on.freshness["finality"] == "receipt" and _on.freshness["confirmations"] == 2 and _on.freshness["from_block"] == 134_129_249)
 _D, _O, _E = "0x" + "ab" * 32, "0x" + "cd" * 32, "0x" + "00" * 32
 def _run(**o):
     a = dict(finality="receipt", confirmations=2, poll=0.02, timeout=1, digest=_D, key_no=4, head=lambda: 100, has_tag=lambda t: True,

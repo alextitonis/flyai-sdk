@@ -42,6 +42,9 @@ const isAddr = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a));
 export const RELAY = "https://api.relay.link";
 /** FreshnessRegistry on Robinhood Chain (reserve-then-sign; deployed 2026-12-09, proxy behind the 30-day timelock, Sourcify exact) */
 export const FRESHNESS_REGISTRY = "0xd9f75599CAaE8eD8F7dAd216CB989C35F64c00F8";
+const FRESHNESS_REGISTRY_BLOCK = 134_129_249;   // its first block on Robinhood Chain
+// Reserved(address indexed owner, address indexed target, uint64 indexed index, bytes32 key, bytes32 digest, uint64 deadline)
+const RESERVED_TOPIC = "0x08a7a7f78ec72220ff133105e49a491db8ee8b7bf21daf00e1ff545d6ff0663a";
 const RESERVE_SEL = "090d7d19";        // reserve(address,uint64,bytes32,bytes32,uint64): target, index, key, digest, deadline
 const RESERVATION_SEL = "e460194d";    // reservation(address,address,uint64,bytes32): owner, target, index, key
 const word = (v) => (typeof v === "string" && v.startsWith("0x") && v.length === 42 ? v.slice(2).toLowerCase().padStart(64, "0") : BigInt(v).toString(16).padStart(64, "0"));
@@ -257,7 +260,11 @@ export class Agent {
       // taken as given and checked below, never converted (0.14.1, from the phase 5 review: Number() let "3000" through)
       // only a missing setting gets its default; null is refused, as in Python
       confirmations: freshness.confirmations === undefined ? 2 : freshness.confirmations, finality: freshness.finality === undefined ? "receipt" : freshness.finality,
-      timeoutMs: freshness.timeoutMs ?? null, pollMs: freshness.pollMs === undefined ? 3000 : freshness.pollMs } : null;
+      timeoutMs: freshness.timeoutMs ?? null, pollMs: freshness.pollMs === undefined ? 3000 : freshness.pollMs,
+      // where to start reading the registry's Reserved events (0.14.3): its first block, known for the default registry
+      fromBlock: freshness.fromBlock === undefined
+        ? (String(typeof freshness === "string" ? freshness : (freshness.registry ?? FRESHNESS_REGISTRY)).toLowerCase() === FRESHNESS_REGISTRY.toLowerCase() ? FRESHNESS_REGISTRY_BLOCK : 0)
+        : freshness.fromBlock } : null;
     if (this.freshness && !this.freshness.registry) throw new Error("freshness: no FreshnessRegistry on this chain yet: pass { registry }");
     if (this.freshness && !["receipt", "safe", "finalized"].includes(this.freshness.finality))
       throw new Error('freshness.finality is "receipt", "safe" or "finalized"');
@@ -267,6 +274,7 @@ export class Agent {
       if (!Number.isSafeInteger(c) || c < 0) throw new Error("freshness.confirmations is a whole number, 0 or more");
       if (!(typeof p === "number" && Number.isFinite(p) && p > 0)) throw new Error("freshness.pollMs is a number of milliseconds above 0");
       if (t !== null && !(typeof t === "number" && Number.isFinite(t) && t > 0)) throw new Error("freshness.timeoutMs is a number of milliseconds above 0 (or leave it out)");
+      if (!Number.isSafeInteger(this.freshness.fromBlock) || this.freshness.fromBlock < 0) throw new Error("freshness.fromBlock is a block number, 0 or more");
     }
     this.relay = relay;
     this.agentId = agentId === undefined || agentId === null || agentId === "" ? null : Number(agentId);
@@ -724,7 +732,34 @@ export class Agent {
     return settleWait({ finality: f.finality, confirmations: f.confirmations, pollMs: f.pollMs, timeoutMs: f.timeoutMs, digest, keyNo: BigInt(index) + 1n,
       head: async () => Number(BigInt(await this.rpc.call("eth_blockNumber"))),
       hasTag: async (tag) => { const b = await this.rpc.call("eth_getBlockByNumber", [tag, false]); return !!b && b.number != null; },
-      reservation: (tag) => this.#reservation(index, key, tag) });
+      reservation: (tag) => this.#reservedBy(index, key, tag) });
+  }
+  /**
+   * The reservation as of a past block (a number, or "safe" / "finalized"), from the registry's Reserved events up to
+   * that block (0.14.3): public Robinhood Chain RPCs keep only recent state, and an eth_call at the safe or finalized
+   * block fails there. A slot is written once, so an event at or before the block is the reservation at that block.
+   */
+  async #reservedBy(index, key, tag) {
+    let to;
+    if (/^0x[0-9a-f]+$/i.test(String(tag))) to = Number(BigInt(tag));
+    else {
+      const b = await this.rpc.call("eth_getBlockByNumber", [tag, false]);
+      if (!b || b.number == null) throw new Error(`this RPC doesn't report "${tag}" blocks`);
+      to = Number(BigInt(b.number));
+    }
+    const t = (v) => "0x" + word(v);
+    const want = String(key).toLowerCase().slice(2).padStart(64, "0");
+    for (let from = this.freshness.fromBlock; from <= to; from += 500_000) {
+      const end = Math.min(to, from + 499_999);
+      const logs = await this.rpc.call("eth_getLogs", [{ address: this.freshness.registry, fromBlock: "0x" + from.toString(16), toBlock: "0x" + end.toString(16),
+        topics: [RESERVED_TOPIC, t(this.address), t(this.vault.vault), t(index)] }]);
+      if (!Array.isArray(logs)) throw new Error("couldn't read the FreshnessRegistry's events, so nothing was sent");
+      for (const l of logs) {
+        const d = String(l.data ?? "").slice(2);
+        if (d.slice(0, 64).toLowerCase() === want) return { digest: "0x" + d.slice(64, 128), deadline: BigInt("0x" + (d.slice(128, 192) || "0")), empty: false };
+      }
+    }
+    return { digest: "0x" + "0".repeat(64), deadline: 0n, empty: true };
   }
   /** Where key #index stands in the FreshnessRegistry, against what this device holds. */
   async #checkSlot(index, key, kept) {

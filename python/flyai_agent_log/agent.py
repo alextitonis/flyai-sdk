@@ -115,6 +115,9 @@ def open_record(blob: str, phrase: str) -> dict:
 
 # FreshnessRegistry on Robinhood Chain (reserve-then-sign; deployed 2026-12-09, proxy behind the 30-day timelock, Sourcify exact)
 FRESHNESS_REGISTRY = "0xd9f75599CAaE8eD8F7dAd216CB989C35F64c00F8"
+_FRESHNESS_REGISTRY_BLOCK = 134_129_249   # its first block on Robinhood Chain
+# Reserved(address indexed owner, address indexed target, uint64 indexed index, bytes32 key, bytes32 digest, uint64 deadline)
+_RESERVED_TOPIC = "0x08a7a7f78ec72220ff133105e49a491db8ee8b7bf21daf00e1ff545d6ff0663a"
 _RESERVE_SEL = "090d7d19"        # reserve(address,uint64,bytes32,bytes32,uint64): target, index, key, digest, deadline
 _RESERVATION_SEL = "e460194d"    # reservation(address,address,uint64,bytes32): owner, target, index, key
 
@@ -325,7 +328,11 @@ class Agent:
                 raise ValueError("freshness poll is a number of seconds above 0")
             if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t <= 0):
                 raise ValueError("freshness timeout is a number of seconds above 0 (or leave it out)")
-            self.freshness = {"registry": reg, "confirmations": c, "finality": o.get("finality", "receipt"), "timeout": t, "poll": float(p)}
+            # where to start reading the registry's Reserved events (0.14.3): its first block, known for the default registry
+            fb = o.get("from_block", _FRESHNESS_REGISTRY_BLOCK if str(reg).lower() == FRESHNESS_REGISTRY.lower() else 0)
+            if isinstance(fb, bool) or not isinstance(fb, int) or fb < 0 or fb > 2**53 - 1:
+                raise ValueError("freshness from_block is a block number, 0 or more")
+            self.freshness = {"registry": reg, "confirmations": c, "finality": o.get("finality", "receipt"), "timeout": t, "poll": float(p), "from_block": fb}
             if self.freshness["finality"] not in ("receipt", "safe", "finalized"):
                 raise ValueError('freshness finality is "receipt", "safe" or "finalized"')
         self.backup = backup
@@ -881,7 +888,34 @@ class Agent:
         settle_wait(finality=f["finality"], confirmations=f["confirmations"], poll=f["poll"], timeout=f["timeout"], digest=digest,
                     key_no=int(index) + 1, head=lambda: int(self.vault._rpc("eth_blockNumber", []), 16),
                     has_tag=lambda tag: bool((b := self.vault._rpc("eth_getBlockByNumber", [tag, False])) and b.get("number") is not None),
-                    reservation=lambda tag: self._reservation(index, key, tag))
+                    reservation=lambda tag: self._reserved_by(index, key, tag))
+
+    def _reserved_by(self, index: int, key: str, tag: str) -> dict:
+        """The reservation as of a past block (a number, or "safe" / "finalized"), from the registry's Reserved events up to
+        that block (0.14.3): public Robinhood Chain RPCs keep only recent state, and an eth_call at the safe or finalized
+        block fails there. A slot is written once, so an event at or before the block is the reservation at that block."""
+        if isinstance(tag, str) and tag.startswith("0x"):
+            to = int(tag, 16)
+        else:
+            b = self.vault._rpc("eth_getBlockByNumber", [tag, False])
+            if not b or b.get("number") is None:
+                raise RuntimeError(f"this RPC doesn't report \"{tag}\" blocks")
+            to = int(b["number"], 16)
+        t = lambda v: "0x" + _word(v)
+        want = key.lower()[2:].rjust(64, "0")
+        frm = self.freshness["from_block"]
+        while frm <= to:
+            end = min(to, frm + 499_999)
+            logs = self.vault._rpc("eth_getLogs", [{"address": self.freshness["registry"], "fromBlock": hex(frm), "toBlock": hex(end),
+                                                    "topics": [_RESERVED_TOPIC, t(self.address), t(self.vault.vault), t(int(index))]}])
+            if not isinstance(logs, list):
+                raise RuntimeError("couldn't read the FreshnessRegistry's events, so nothing was sent")
+            for lg in logs:
+                d = str(lg.get("data", ""))[2:]
+                if d[:64].lower() == want:
+                    return {"digest": "0x" + d[64:128], "deadline": int(d[128:192] or "0", 16), "empty": False}
+            frm = end + 1
+        return {"digest": "0x" + "0" * 64, "deadline": 0, "empty": True}
 
     def _check_slot(self, index: int, key: str, kept) -> str:
         slot = self._reservation(index, key)

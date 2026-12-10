@@ -331,6 +331,10 @@ once its own digest shows there:
 | `"safe"` | the chain's `safe` block: the batch is on the parent chain | 7 to 13 min | the parent chain not reorganising |
 | `"finalized"` | the chain's `finalized` block | 14 to 20 min | nothing beyond the parent chain's finality |
 
+Since 0.14.3 the slot at a past point is read from the registry's `Reserved` events up to that block, not with a state
+read at that block: public Robinhood Chain RPCs keep only recent state, so `"safe"` and `"finalized"` used to fail
+closed there. A slot is written once, so an event at or before the block is the reservation at that block. Events are
+read from `fromBlock` (Python: `from_block`), the default registry's first block unless you pass another.
 A reservation a reorg dropped never shows at that point, and another device's shows its own digest. Either way, and
 after `timeoutMs` (5, 45 or 90 minutes by default), the call is not sent; sending again later sends the same call.
 The deadline is a hard one (0.14.0): a slow RPC can't hold the wait past it, and a reading that comes back after it
