@@ -28,7 +28,7 @@ __all__ = [
     "day_message", "sign_day", "verify_day", "root_from_proof", "Client", "ApiError",
     "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper", "attestation_leaf", "leaf_of",
     "wallet_set", "wallet_set_hash"]
-__version__ = "0.14.3"
+__version__ = "0.14.4"
 
 ALG = "ML-DSA-65"
 SERVER = "https://flyai-mine.fly.dev"
