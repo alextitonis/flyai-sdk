@@ -310,7 +310,7 @@ class Agent:
         self.state_dir = Path(state_dir)
         # reserve-then-sign (0.12.0, optional): freshness from the chain instead of this device's own memory
         self.freshness = None
-        if freshness:
+        if freshness or isinstance(freshness, dict):   # an empty dict switches it on with the defaults, as {} does in JS (0.14.2)
             reg = freshness if isinstance(freshness, str) else ((freshness.get("registry") if isinstance(freshness, dict) else None) or FRESHNESS_REGISTRY)
             if not reg:
                 raise ValueError("freshness: no FreshnessRegistry on this chain yet: pass {'registry': ...}")
@@ -319,7 +319,7 @@ class Agent:
             # chain, "finalized" = that parent block is final
             c, t, p = o.get("confirmations", 2), o.get("timeout"), o.get("poll", 3)
             # 0.14.0 (phase 4 review): settings checked, not coerced
-            if isinstance(c, bool) or not isinstance(c, int) or c < 0:
+            if isinstance(c, bool) or not isinstance(c, int) or c < 0 or c > 2**53 - 1:   # JS's Number.MAX_SAFE_INTEGER, as in JS
                 raise ValueError("freshness confirmations is a whole number, 0 or more")
             if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or p <= 0:
                 raise ValueError("freshness poll is a number of seconds above 0")

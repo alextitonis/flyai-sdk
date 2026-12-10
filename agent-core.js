@@ -256,7 +256,7 @@ export class Agent {
     this.freshness = freshness ? { registry: typeof freshness === "string" ? freshness : (freshness.registry ?? FRESHNESS_REGISTRY),
       // taken as given and checked below, never converted (0.14.1, from the phase 5 review: Number() let "3000" through)
       // only a missing setting gets its default; null is refused, as in Python
-      confirmations: freshness.confirmations === undefined ? 2 : freshness.confirmations, finality: freshness.finality ?? "receipt",
+      confirmations: freshness.confirmations === undefined ? 2 : freshness.confirmations, finality: freshness.finality === undefined ? "receipt" : freshness.finality,
       timeoutMs: freshness.timeoutMs ?? null, pollMs: freshness.pollMs === undefined ? 3000 : freshness.pollMs } : null;
     if (this.freshness && !this.freshness.registry) throw new Error("freshness: no FreshnessRegistry on this chain yet: pass { registry }");
     if (this.freshness && !["receipt", "safe", "finalized"].includes(this.freshness.finality))

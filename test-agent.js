@@ -106,6 +106,10 @@ check("account: execute and cancel calldata", executeTx(A.account, { calls: ac, 
   check("freshness settings: numbers given as strings are refused, not converted (as in Python)",
     /confirmations/.test(mk({ confirmations: "2" })) && /pollMs/.test(mk({ pollMs: "3000" })) && /confirmations/.test(mk({ confirmations: true }))
       && /pollMs/.test(mk({ pollMs: null })) && mk({}) === "ok");
+  check("freshness settings: finality null is refused, confirmations above 2^53-1 too (both as in Python, 0.14.2)",
+    /finality/.test(mk({ finality: null })) && /confirmations/.test(mk({ confirmations: 2 ** 53 })) && mk({ confirmations: 2 ** 53 - 1 }) === "ok");
+  const on = new Core({ privateKey: V.cases[0].privateKey, store: memoryStore(), freshness: {} });
+  check("freshness: {} switches the mode on with the defaults (as {} in Python)", on.freshness?.finality === "receipt" && on.freshness.confirmations === 2);
   const D = "0x" + "ab".repeat(32), OTHER = "0x" + "cd".repeat(32), E = "0x" + "00".repeat(32);
   const base = { finality: "receipt", confirmations: 2, pollMs: 20, digest: D, keyNo: 4n, head: async () => 100, hasTag: async () => true };
   const res = (d) => async () => ({ digest: d, empty: d === E });
