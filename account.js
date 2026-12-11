@@ -180,11 +180,17 @@ export class Accounts {
     const sig = this.#signed(account, s, seed, digest, await this.remoteCancelDigest(account, { deadline: dl, nextKey }));
     return { kind: "cancelRecovery", owner, account, index: s.index, key: s.key, digest, deadline: dl, nextKey, tx: accountCancelTx(account, { deadline: dl, sig, nextKey }) };
   }
-  /** Lost the phrase: key #index of a NEW phrase, and the call to start a 30-day recovery from the owner's wallet. */
+  /** The account's quantumVersion() (1 if it has none). 2 = skipExecute, and recovery moves to the next index. */
+  async version(account) {
+    try { return Number(BigInt(await this.#call(account, selector("quantumVersion()")))); } catch { return 1; }
+  }
+  /** Lost the phrase: a key of a NEW phrase, and the call to start a 30-day recovery from the owner's wallet. On a v2
+   *  account a finished recovery moves to the next index (0.14.6, ERC-8499 review), so the key is for index + 1. */
   async prepareRecovery({ newPhrase, owner }) {
     const account = await this.accountOf(owner), s = await this.state(account);
     if (!s.exists) throw new Error("this wallet has no Quantum Account yet");
-    const key = accountKey(newPhrase, account, s.index, { chainId: this.chainId });
-    return { kind: "startRecovery", owner, account, index: s.index, key, tx: startAccountRecoveryTx(account, key) };
+    const at = (await this.version(account)) >= 2 ? s.index + 1n : s.index;
+    const key = accountKey(newPhrase, account, at, { chainId: this.chainId });
+    return { kind: "startRecovery", owner, account, index: at, key, tx: startAccountRecoveryTx(account, key) };
   }
 }

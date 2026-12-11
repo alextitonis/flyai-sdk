@@ -262,12 +262,18 @@ export class Vault {
     const sig = await this.#signed(a, seed, owner, digest, await this.remoteCancelDigest({ owner, deadline: dl, nextKey }));
     return { kind: "cancelRecovery", owner, index: a.index, key: a.key, digest, deadline: dl, nextKey, tx: cancelRecoveryTx({ owner, deadline: dl, sig, nextKey }, this.#opts) };
   }
-  /** Lost the phrase: the key of a NEW phrase at the vault's current index, and the tx to send from the owner's wallet. */
+  /** The contract's quantumVersion() (1 if it has none). 2 = skipWithdraw, and recovery moves to the next index. */
+  async version() {
+    try { return Number(big(words(await this.#call(call("quantumVersion()", [])))[0])); } catch { return 1; }
+  }
+  /** Lost the phrase: the key of a NEW phrase, and the tx to send from the owner's wallet. On a v2 vault a finished
+   *  recovery moves to the next index (0.14.6, ERC-8499 review: no index serves two keys), so the key is for index + 1. */
   async prepareRecovery({ newPhrase: p, owner }) {
     const a = await this.account(owner);
     if (/^0x0{64}$/.test(a.key)) throw new Error("this wallet has no vault yet");
-    const key = phraseKey(p, owner, a.index, this.#opts);
-    return { kind: "startRecovery", owner, index: a.index, key, tx: startRecoveryTx(key, this.#opts) };
+    const at = (await this.version()) >= 2 ? a.index + 1n : a.index;
+    const key = phraseKey(p, owner, at, this.#opts);
+    return { kind: "startRecovery", owner, index: at, key, tx: startRecoveryTx(key, this.#opts) };
   }
   /** Is this phrase the one behind `owner`'s vault right now? */
   async phraseMatches(phrase, owner) {

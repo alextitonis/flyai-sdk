@@ -198,7 +198,9 @@ p = Vault().prepare_withdraw(phrase, owner, [TOKENS["ETH"]], [10**15])
 send(p["tx"])
 ```
 
-Also: `approveTx`/`depositTx`, `prepareCancelRecovery` (anyone may send it), `prepareRecovery` (new phrase, 30 days),
+Also: `approveTx`/`depositTx`, `prepareCancelRecovery` (anyone may send it), `prepareRecovery` (new phrase, 30 days;
+from 0.14.6 it reads the contract's `quantumVersion()`, and on v2 contracts, where a finished recovery moves to the next
+index so that no index ever serves two keys, it derives the new phrase's key for that next index),
 `finishRecoveryTx`, `account`, `balances`, `phraseMatches`, and the raw pieces (`keyHash`, `sign`, `verifyKeyHash`,
 `withdrawDigest`, `keyContext`). Python names are the same in snake_case. Full example with viem:
 [`vault-example.js`](vault-example.js).

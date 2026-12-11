@@ -230,6 +230,15 @@ class Accounts:
         s = self.state(account)
         if not s["exists"]:
             raise ValueError("this wallet has no Quantum Account yet")
-        key = account_key(new_phrase_words, account, s["index"], self.chain_id)
-        return {"kind": "startRecovery", "owner": owner, "account": account, "index": s["index"], "key": key,
+        # on a v2 account a finished recovery moves to the next index (0.14.6, ERC-8499 review): the key is for index + 1
+        at = s["index"] + 1 if self.version(account) >= 2 else s["index"]
+        key = account_key(new_phrase_words, account, at, self.chain_id)
+        return {"kind": "startRecovery", "owner": owner, "account": account, "index": at, "key": key,
                 "tx": start_account_recovery_tx(account, key)}
+
+    def version(self, account: str) -> int:
+        """The account's quantumVersion() (1 if it has none). 2 = skipExecute, and recovery moves to the next index."""
+        try:
+            return int(self._call(account, _sel("quantumVersion()")), 16)
+        except Exception:
+            return 1

@@ -353,13 +353,22 @@ class Vault:
         return {"kind": "cancelRecovery", "owner": owner, "index": a["index"], "key": a["key"], "digest": digest,
                 "deadline": dl, "next_key": nxt, "tx": cancel_recovery_tx(owner, dl, sig, nxt, self.vault)}
 
+    def version(self) -> int:
+        """The contract's quantumVersion() (1 if it has none). 2 = skipWithdraw, and recovery moves to the next index."""
+        try:
+            return int(self._call(_call("quantumVersion()", [])), 16)
+        except Exception:
+            return 1
+
     def prepare_recovery(self, new_phrase_words: str, owner: str) -> dict:
-        """Lost the phrase: the key of a NEW phrase at the vault's current index, and the tx to send from the owner's wallet."""
+        """Lost the phrase: the key of a NEW phrase, and the tx to send from the owner's wallet. On a v2 vault a finished
+        recovery moves to the next index (0.14.6, ERC-8499 review: no index serves two keys), so the key is for index + 1."""
         a = self.account(owner)
         if a["key"] == _ZERO:
             raise ValueError("this wallet has no vault yet")
-        key = phrase_key(new_phrase_words, owner, a["index"], self.chain_id, self.vault)
-        return {"kind": "startRecovery", "owner": owner, "index": a["index"], "key": key, "tx": start_recovery_tx(key, self.vault)}
+        at = a["index"] + 1 if self.version() >= 2 else a["index"]
+        key = phrase_key(new_phrase_words, owner, at, self.chain_id, self.vault)
+        return {"kind": "startRecovery", "owner": owner, "index": at, "key": key, "tx": start_recovery_tx(key, self.vault)}
 
     def phrase_matches(self, phrase: str, owner: str) -> bool:
         """Is this phrase the one behind `owner`'s vault right now?"""
