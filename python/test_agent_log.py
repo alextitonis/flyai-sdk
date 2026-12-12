@@ -175,7 +175,38 @@ def test_vault_phrase_force_tightens_an_existing_phrase_files_permissions():
         assert stat.S_IMODE(f.stat().st_mode) == 0o600 and len(f.read_text().split()) == 24
 
 
+def test_v4_fly_identity():
+    """Version 4 (review 12-12): a fly's message signs chain, registry and its ERC-8004 agent id; same text as JavaScript."""
+    import json, os, subprocess
+    from dilithium_py.ml_dsa import ML_DSA_65
+    from flyai_agent_log import fly_message, check_log
+    w = ["0x9906993c5be8639105fc513cea7f6ca84dd54a40"]
+    root = "0x" + "ab" * 32
+    m4 = fly_message(483, "2026-12-13", 2, root, w, 20801)
+    keys = list(json.loads(m4).keys())
+    assert keys == ["v", "kind", "fly", "chain", "registry", "agent", "day", "wallets", "trades", "root"], keys
+    js = subprocess.run(["node", "-e", f"import('./index.js').then(m => process.stdout.write(m.flyMessage(483, '2026-12-13', 2, '{root}', {json.dumps(w)}, 20801)))"],
+                        capture_output=True, text=True, cwd=os.path.join(os.path.dirname(__file__), "..")).stdout
+    assert js == m4, (js, m4)
+    pk, sk = ML_DSA_65.key_derive(bytes([7]) * 32)
+    lines = ["a", "b"]
+    from flyai_agent_log import merkle_root
+    r = merkle_root(lines)
+    msg = fly_message(483, "2026-12-13", 2, r, w, 20801)
+    log = {"fly": 483, "fly_agent": 20801, "day": "2026-12-13", "public_key": "0x" + pk.hex(), "trades": lines, "root": r, "message": msg,
+           "signature": "0x" + ML_DSA_65.sign(sk, msg.encode(), deterministic=True).hex(), "signed_wallets": w, "validation": {"status": "valid"}}
+    fails = lambda l: [c["id"] for c in check_log(l, on_chain=False)["checks"] if c["ok"] is False]
+    assert fails(log) == [], fails(log)
+    assert fails({**log, "fly_agent": 20844}) == ["message"]
+    assert fails({k: v for k, v in log.items() if k != "fly_agent"}) == ["message"]
+    if os.environ.get("ONCHAIN"):
+        ident = next(c for c in check_log(log)["checks"] if c["id"] == "identity")
+        assert ident["ok"] is True, ident
+    print("ok   v4: fly identity signed, same text as JavaScript, checked offline" + (" and on chain" if os.environ.get("ONCHAIN") else ""))
+
+
 if __name__ == "__main__":
+    test_v4_fly_identity()
     test_vector()
     test_sign_and_tamper()
     test_check_log()

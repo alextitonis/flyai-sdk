@@ -177,9 +177,32 @@ export const ANCHORS = {
 };
 export const RPC = "https://rpc.mainnet.chain.robinhood.com";
 
-/** The exact text a Trader Fly's key signs for a day (version 2 with its wallet set). */
-export const flyMessage = (fly, day, trades, root, wallets = null) =>
-  JSON.stringify({ v: wallets ? 2 : 1, kind: "fly.ai trade log", fly: Number(fly), day, ...(wallets ? { wallets: walletSetHash(wallets) } : {}), trades, root });
+/**
+ * The exact text a Trader Fly's key signs for a day: version 2 with its wallet set; version 4 with its ERC-8004 agent too
+ * (chain, registry and agent id signed, review 12-12: the post-quantum signature binds the log to the identity).
+ */
+export const flyMessage = (fly, day, trades, root, wallets = null, agent = null) => agent != null && wallets
+  ? JSON.stringify({ v: 4, kind: "fly.ai trade log", fly: Number(fly), chain: CHAIN_ID, registry: IDENTITY_REGISTRY, agent: Number(agent), day,
+      wallets: walletSetHash(wallets), trades, root })
+  : JSON.stringify({ v: wallets ? 2 : 1, kind: "fly.ai trade log", fly: Number(fly), day, ...(wallets ? { wallets: walletSetHash(wallets) } : {}), trades, root });
+
+async function ethCall(to, data, rpc) {
+  const r = await fetch(rpc, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_call", params: [{ to, data }, "latest"] }) });
+  const j = await r.json();
+  if (j.error || typeof j.result !== "string") throw new Error("eth_call failed");
+  return j.result;
+}
+const sel = (sig) => "0x" + hex(keccak_256(utf8(sig))).slice(2, 10);
+const word = (n) => BigInt(n).toString(16).padStart(64, "0");
+/** An ERC-8004 agent's registration URI and owner, read from the Identity Registry. */
+export async function agentRecord(agent, rpc = RPC) {
+  const uriHex = (await ethCall(IDENTITY_REGISTRY, sel("tokenURI(uint256)") + word(agent), rpc)).slice(2);
+  const off = Number(BigInt("0x" + uriHex.slice(0, 64))) * 2, len = Number(BigInt("0x" + uriHex.slice(off, off + 64)));
+  const uri = new TextDecoder().decode(unhex("0x" + uriHex.slice(off + 64, off + 64 + len * 2)));
+  const owner = "0x" + (await ethCall(IDENTITY_REGISTRY, sel("ownerOf(uint256)") + word(agent), rpc)).slice(-40);
+  return { uri, owner: owner.toLowerCase() };
+}
 
 /** A signed day as fly.ai publishes it: the lines, message, signature, key, validation, proof and Bitcoin stamp. */
 export async function fetchLog({ fly, agent, day, server = SERVER }) {
@@ -206,7 +229,7 @@ async function rootOnChain(contract, day, rpc) {
  * on-chain root is read from Robinhood Chain; validators and Bitcoin are reported as published (`ots verify` checks
  * the Bitcoin proof independently).
  */
-export async function checkLog(log, { rpc = RPC, onChain = true } = {}) {
+export async function checkLog(log, { rpc = RPC, onChain = true, server = SERVER } = {}) {
   const checks = [];
   const add = (id, ok, detail) => checks.push({ id, ok, detail });
   const isFly = log.fly != null;
@@ -216,15 +239,18 @@ export async function checkLog(log, { rpc = RPC, onChain = true } = {}) {
   // version 2 signs the wallet set: the log carries it as signed_wallets (lowercase, unique, sorted)
   let mv = 1;
   try { mv = JSON.parse(log.message).v; } catch { /* not JSON: fails below */ }
-  const v2 = mv === 2 || mv === 3, v3 = mv === 3;
+  const v2 = [2, 3, 4, 5].includes(mv), v3 = mv === 3 || mv === 5;
+  // versions 4 and 5: a fly's message also signs its ERC-8004 identity; the log names the agent as fly_agent
+  const ident = isFly && (mv === 4 || mv === 5);
+  const fa = ident && Number.isInteger(log.fly_agent) ? log.fly_agent : null;
   const sw = v2 && isWalletSet(log.signed_wallets) ? log.signed_wallets : null;
   // version 3 also signs resolutions of earlier days' unsigned wallets (the log carries them in signing order)
   let rs = null;
   try { rs = v3 ? resolutionList(log.resolutions, log.day) : null; } catch { rs = null; }
-  const canonical = (v2 && !sw) || (v3 && !rs) ? null
-    : isFly ? flyMessage(log.fly, log.day, log.trades.length, log.root, sw) : dayMessage(log.agent, log.day, log.trades.length, log.root, sw, rs);
+  const canonical = (v2 && !sw) || (v3 && !rs) || (ident && fa == null) || (isFly && mv === 5) ? null
+    : isFly ? flyMessage(log.fly, log.day, log.trades.length, log.root, sw, fa) : dayMessage(log.agent, log.day, log.trades.length, log.root, sw, rs);
   add("message", log.message === canonical, log.message === canonical
-    ? `signed text names ${isFly ? `fly #${log.fly}` : `agent ${log.agent}`}, ${log.day}, ${log.trades.length} trades${sw ? `, ${sw.length} wallets` : ""} and the root`
+    ? `signed text names ${isFly ? `fly #${log.fly}${fa != null ? ` (ERC-8004 agent ${fa})` : ""}` : `agent ${log.agent}`}, ${log.day}, ${log.trades.length} trades${sw ? `, ${sw.length} wallets` : ""} and the root`
     : v2 && !sw ? "a version 2 message needs its signed wallet set" : "the signed text doesn't match this log's id, day, count or root");
   const computed = merkleRoot(log.trades);
   add("lines", computed === log.root, computed === log.root ? "the trade lines hash to the signed root" : `the trade lines hash to ${computed}, not the signed root`);
@@ -254,6 +280,17 @@ export async function checkLog(log, { rpc = RPC, onChain = true } = {}) {
           zero ? `${label} has no root for ${log.day} yet` : r === want ? `${label} on Robinhood Chain holds this day root` : `the chain holds another root (${r})`);
       } catch { add(`chain:${name}`, null, "couldn't read Robinhood Chain"); }
     }
+  }
+  // the signed identity on chain: the agent's registration (set by its own wallet) names this fly, and its owner is in
+  // the signed wallet set, so fly <-> agent <-> wallet is authenticated, not just the server's word (review 12-12)
+  if (fa != null && onChain) {
+    try {
+      const rec = await agentRecord(fa, rpc);
+      const uriOk = rec.uri === `${server.replace(/\/$/, "")}/api/agents/fly/${Number(log.fly)}.json`;
+      const ownerOk = !!sw && sw.includes(rec.owner);
+      add("identity", uriOk && ownerOk, uriOk && ownerOk ? `ERC-8004 agent ${fa}'s registration names fly #${log.fly}, and its owner ${rec.owner} is in the signed wallet set`
+        : !uriOk ? `agent ${fa}'s registration (${rec.uri}) doesn't name fly #${log.fly}` : `agent ${fa}'s owner ${rec.owner} isn't in the signed wallet set`);
+    } catch { add("identity", null, "couldn't read the Identity Registry"); }
   }
   // reported apart (ERC-8547 "Verification results"): they don't make a log fake, so they don't count toward ok
   const c = log.completeness;

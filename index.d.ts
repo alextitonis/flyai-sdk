@@ -30,15 +30,18 @@ export declare function leafOf(format: LeafFormat | undefined, message: string, 
 
 export declare const ANCHORS: { flies: string; validated: string };
 export declare const RPC: string;
-export interface PublishedLog extends SignedDay { fly?: number; agent?: number; public_key: string; leaf: string; wallets?: string[]; signed_wallets?: string[];
+export interface PublishedLog extends SignedDay { fly?: number; agent?: number; /** a fly's ERC-8004 agent id, signed in a version 4 message */ fly_agent?: number; public_key: string; leaf: string; wallets?: string[]; signed_wallets?: string[];
   validation: { status: string; reason: string | null; verdicts: number; said_valid: number; incomplete: unknown };
   leaf_format?: LeafFormat; day_root: string | null; proof: ProofStep[] | null; in_day: boolean; key_now?: string | null;
   validated?: { leaf_format: LeafFormat; leaf: string; root: string | null; proof: ProofStep[] | null; in_day: boolean; bitcoin: unknown; anchor: unknown };
   completeness?: { missing: number; examples: string[]; checked_transfers: number } | null; bitcoin: { status: string; height: number | null; ots: string; file: string } | null; anchor: unknown }
 export interface Check { id: string; ok: boolean | null; detail: string; separate?: boolean }
-export declare function flyMessage(fly: number, day: string, trades: number, root: string, wallets?: string[] | null): string;
+/** Version 4 when `agent` is given with `wallets`: the fly's ERC-8004 chain, registry and agent id are signed too. */
+export declare function flyMessage(fly: number, day: string, trades: number, root: string, wallets?: string[] | null, agent?: number | null): string;
+/** An ERC-8004 agent's registration URI and owner (lowercase), read from the Identity Registry. */
+export declare function agentRecord(agent: number, rpc?: string): Promise<{ uri: string; owner: string }>;
 export declare function fetchLog(q: { fly?: number; agent?: number; day: string | Date; server?: string }): Promise<PublishedLog>;
-export declare function checkLog(log: PublishedLog, opts?: { rpc?: string; onChain?: boolean }): Promise<{ ok: boolean; checks: Check[] }>;
+export declare function checkLog(log: PublishedLog, opts?: { rpc?: string; onChain?: boolean; server?: string }): Promise<{ ok: boolean; checks: Check[] }>;
 export declare function tamper(log: PublishedLog, how?: "trade" | "signature" | "root"): PublishedLog;
 
 export declare class Client {

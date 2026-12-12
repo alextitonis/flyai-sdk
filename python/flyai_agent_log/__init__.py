@@ -299,9 +299,13 @@ ANCHORS = {
 RPC = "https://rpc.mainnet.chain.robinhood.com"
 
 
-def fly_message(fly: int, day: str, trades: int, root: str, wallets: list[str] | None = None) -> str:
-    """The exact text a Trader Fly's key signs for a day (version 2 with its wallet set)."""
-    m = {"v": 2 if wallets else 1, "kind": "fly.ai trade log", "fly": int(fly), "day": day}
+def fly_message(fly: int, day: str, trades: int, root: str, wallets: list[str] | None = None, agent: int | None = None) -> str:
+    """The exact text a Trader Fly's key signs for a day: version 2 with its wallet set; version 4 with its ERC-8004
+    agent too (chain, registry and agent id signed, review 12-12)."""
+    if agent is not None and wallets:
+        m = {"v": 4, "kind": "fly.ai trade log", "fly": int(fly), "chain": CHAIN_ID, "registry": IDENTITY_REGISTRY, "agent": int(agent), "day": day}
+    else:
+        m = {"v": 2 if wallets else 1, "kind": "fly.ai trade log", "fly": int(fly), "day": day}
     if wallets:
         m["wallets"] = wallet_set_hash(wallets)
     m.update({"trades": trades, "root": root})
@@ -337,7 +341,25 @@ def _root_on_chain(contract: str, day: str, rpc: str) -> str:
     return "0x" + r["result"][2:66]
 
 
-def check_log(log: dict, rpc: str = RPC, on_chain: bool = True) -> dict:
+def _eth_call(to: str, data: str, rpc: str) -> str:
+    r = _get_json(rpc, {"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": to, "data": data}, "latest"]})
+    if r.get("error") or not isinstance(r.get("result"), str):
+        raise RuntimeError("eth_call failed")
+    return r["result"]
+
+
+def agent_record(agent: int, rpc: str = RPC) -> dict:
+    """An ERC-8004 agent's registration URI and owner, read from the Identity Registry."""
+    w = format(int(agent), "064x")
+    h = _eth_call(IDENTITY_REGISTRY, "0x" + _k(b"tokenURI(uint256)")[:4].hex() + w, rpc)[2:]
+    off = int(h[:64], 16) * 2
+    n = int(h[off:off + 64], 16)
+    uri = bytes.fromhex(h[off + 64:off + 64 + n * 2]).decode()
+    owner = "0x" + _eth_call(IDENTITY_REGISTRY, "0x" + _k(b"ownerOf(uint256)")[:4].hex() + w, rpc)[-40:]
+    return {"uri": uri, "owner": owner.lower()}
+
+
+def check_log(log: dict, rpc: str = RPC, on_chain: bool = True, server: str = SERVER) -> dict:
     """Checks a log step by step on this machine. Each check: {id, ok: True | False | None (not decided yet), detail};
     ok overall = no check failed. Same checks as the JavaScript package's checkLog."""
     checks = []
@@ -354,18 +376,21 @@ def check_log(log: dict, rpc: str = RPC, on_chain: bool = True) -> dict:
     n = len(log["trades"])
     try:   # version 2 signs the wallet set: the log carries it as signed_wallets (lowercase, unique, sorted)
         mv = json.loads(log["message"]).get("v")
-        v2 = mv in (2, 3)
+        v2 = mv in (2, 3, 4, 5)
     except Exception:
         mv, v2 = 1, False
     sw = log.get("signed_wallets") if v2 and _is_wallet_set(log.get("signed_wallets")) else None
-    v3 = v2 and mv == 3
+    v3 = v2 and mv in (3, 5)
+    # versions 4 and 5: a fly's message also signs its ERC-8004 identity; the log names the agent as fly_agent
+    ident = is_fly and mv in (4, 5)
+    fa = log.get("fly_agent") if ident and isinstance(log.get("fly_agent"), int) and not isinstance(log.get("fly_agent"), bool) else None
     try:   # version 3 also signs resolutions of earlier days' unsigned wallets
         rs = resolution_list(log.get("resolutions"), log["day"]) if v3 else None
     except Exception:
         rs = None
-    canonical = None if (v2 and not sw) or (v3 and not rs) else (fly_message(log["fly"], log["day"], n, log["root"], sw) if is_fly
+    canonical = None if (v2 and not sw) or (v3 and not rs) or (ident and fa is None) or (is_fly and mv == 5) else (fly_message(log["fly"], log["day"], n, log["root"], sw, fa) if is_fly
                                                                    else day_message(log["agent"], log["day"], n, log["root"], sw, rs))
-    who = f"fly #{log['fly']}" if is_fly else f"agent {log['agent']}"
+    who = (f"fly #{log['fly']}" + (f" (ERC-8004 agent {fa})" if fa is not None else "")) if is_fly else f"agent {log['agent']}"
     ws_text = f", {len(sw)} wallets" if sw else ""
     add("message", log["message"] == canonical, f"signed text names {who}, {log['day']}, {n} trades{ws_text} and the root"
         if log["message"] == canonical else ("a version 2 message needs its signed wallet set" if v2 and not sw
@@ -406,6 +431,18 @@ def check_log(log: dict, rpc: str = RPC, on_chain: bool = True) -> dict:
                     else f"{label} on Robinhood Chain holds this day root" if r == want else f"the chain holds another root ({r})")
             except Exception:
                 add(f"chain:{name}", None, "couldn't read Robinhood Chain")
+    # the signed identity on chain: the agent's registration (set by its own wallet) names this fly, and its owner is in
+    # the signed wallet set, so fly <-> agent <-> wallet is authenticated, not just the server's word (review 12-12)
+    if fa is not None and on_chain:
+        try:
+            rec = agent_record(fa, rpc)
+            uri_ok = rec["uri"] == f"{server.rstrip('/')}/api/agents/fly/{int(log['fly'])}.json"
+            owner_ok = bool(sw) and rec["owner"] in sw
+            add("identity", uri_ok and owner_ok,
+                f"ERC-8004 agent {fa}'s registration names fly #{log['fly']}, and its owner {rec['owner']} is in the signed wallet set" if uri_ok and owner_ok
+                else (f"agent {fa}'s registration ({rec['uri']}) doesn't name fly #{log['fly']}" if not uri_ok else f"agent {fa}'s owner {rec['owner']} isn't in the signed wallet set"))
+        except Exception:
+            add("identity", None, "couldn't read the Identity Registry")
     # reported apart (ERC-8547 "Verification results"): they don't make a log fake, so they don't count toward ok
     c = log.get("completeness")
     checks.append({"id": "completeness", "separate": True, "ok": (c["missing"] == 0) if c else None,

@@ -85,5 +85,28 @@ check("pq-leaf-v2 leaf matches the vector", attestationLeaf(v.message, v.signatu
     && (await ids({ ...log2, signed_wallets: w.wallets.slice(1) })) === "message");
   check("v2: a fly's message signs the hash after the day", Object.keys(JSON.parse(flyMessage(1, v.day, 1, v.root, w.wallets))).join() === "v,kind,fly,day,wallets,trades,root");
 }
+{
+  // version 4 (review 12-12): a fly's message also signs its ERC-8004 identity: chain, registry, agent
+  const W = ["0x9906993c5be8639105fc513cea7f6ca84dd54a40"];
+  const m4 = flyMessage(483, v.day, lines.length, v.root, W, 20801);
+  check("v4: a fly's message names chain, registry and agent after the fly",
+    Object.keys(JSON.parse(m4)).join() === "v,kind,fly,chain,registry,agent,day,wallets,trades,root" && JSON.parse(m4).v === 4 && JSON.parse(m4).agent === 20801);
+  const { ml_dsa65 } = await import("@noble/post-quantum/ml-dsa.js");
+  const kk = ml_dsa65.keygen(new Uint8Array(32).fill(7));
+  const h = (b) => "0x" + Buffer.from(b).toString("hex");
+  const log4 = { fly: 483, fly_agent: 20801, day: v.day, public_key: h(kk.publicKey), trades: lines, root: v.root, message: m4,
+    signature: h(ml_dsa65.sign(new TextEncoder().encode(m4), kk.secretKey)), signed_wallets: W, validation: { status: "valid" } };
+  const ids4 = async (l, o = { onChain: false }) => (await checkLog(l, o)).checks.filter((c) => c.ok === false).map((c) => c.id).join(",");
+  check("v4: checkLog passes it offline", (await ids4(log4)) === "");
+  check("v4: another fly_agent, or none, fails the message", (await ids4({ ...log4, fly_agent: 20844 })) === "message" && (await ids4({ ...log4, fly_agent: undefined })) === "message");
+  if (process.env.ONCHAIN) {   // reads the Identity Registry on Robinhood Chain
+    const id = async (l) => (await checkLog(l)).checks.find((c) => c.id === "identity");
+    const good = await id(log4);
+    check("v4 on chain: agent 20801's registration names fly #483 and its owner is in the signed set", good?.ok === true, good?.detail);
+    const wrong = { ...log4, fly: 34, message: flyMessage(34, v.day, lines.length, v.root, W, 20801) };
+    wrong.signature = h(ml_dsa65.sign(new TextEncoder().encode(wrong.message), kk.secretKey));
+    check("v4 on chain: the same agent claimed by another fly fails identity", (await id(wrong))?.ok === false);
+  }
+}
 console.log(failed ? `${failed} FAILED` : "all ok");
 process.exit(failed ? 1 : 0);
