@@ -28,7 +28,7 @@ __all__ = [
     "day_message", "sign_day", "verify_day", "root_from_proof", "Client", "ApiError",
     "ANCHORS", "RPC", "fly_message", "fetch_log", "check_log", "tamper", "attestation_leaf", "leaf_of",
     "wallet_set", "wallet_set_hash"]
-__version__ = "0.14.6"
+__version__ = "0.14.7"
 
 ALG = "ML-DSA-65"
 SERVER = "https://flyai-mine.fly.dev"
@@ -85,6 +85,10 @@ def _field(v) -> str:
         return ""
     if isinstance(v, bool):
         return "true" if v else "false"
+    # JavaScript only has floats: a Decimal (web3's from_wei) and a whole number past 2^53 are written as the float JS
+    # would hold, so both packages still make the same line (#436)
+    if isinstance(v, Decimal) or (isinstance(v, int) and abs(v) > 2 ** 53):
+        v = float(v)
     if isinstance(v, float):
         if not math.isfinite(v):
             raise ValueError("numbers must be finite")
