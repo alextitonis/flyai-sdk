@@ -126,7 +126,7 @@ export function signDay({ agentId, day, lines, secretKey, wallets, resolutions }
   const d = dayText(day);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw new Error("day is YYYY-MM-DD (UTC)");
   // 8 fields, or 10 with chain and token (tradeLine with chain/token, 0.4.0)
-  for (const l of lines) if (typeof l !== "string" || ![8, 10].includes(l.split("|").length) || /[\r\n]/.test(l)) throw new Error(`not a trade line: ${l}`);
+  for (const l of lines) if (typeof l !== "string" || ![8, 10].includes(l.split("|").length) || /[\r\n]/.test(l) || l.length > 400) throw new Error(`not a trade line (8 or 10 fields, one line, at most 400 characters as the validators require): ${l}`);
   const root = merkleRoot(lines);
   const ws = wallets ? walletSet(wallets) : null;
   if (resolutions?.length && !ws) throw new Error("resolutions need the day's wallet set (version 3 builds on version 2)");

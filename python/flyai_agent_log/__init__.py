@@ -236,8 +236,8 @@ def sign_day(agent_id: int, day, lines: list[str], secret_key: str, wallets: lis
     the agent acted from or held assets in that day) to sign a version 2 message: recommended (ERC-8547)."""
     d = _day_text(day)
     for l in lines:   # 8 fields, or 10 with chain and token (trade_line with chain/token, 0.4.0)
-        if not isinstance(l, str) or len(l.split("|")) not in (8, 10) or re.search(r"[\r\n]", l):
-            raise ValueError(f"not a trade line: {l!r}")
+        if not isinstance(l, str) or len(l.split("|")) not in (8, 10) or re.search(r"[\r\n]", l) or len(l.encode("utf-16-le")) // 2 > 400:   # the validators cap a line at 400 (JS) characters
+            raise ValueError(f"not a trade line (8 or 10 fields, one line, at most 400 characters): {l!r}")
     root = merkle_root(lines)
     ws = wallet_set(wallets) if wallets else None
     if resolutions and not ws:
