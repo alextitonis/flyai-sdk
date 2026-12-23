@@ -299,15 +299,21 @@ ANCHORS = {
 RPC = "https://rpc.mainnet.chain.robinhood.com"
 
 
-def fly_message(fly: int, day: str, trades: int, root: str, wallets: list[str] | None = None, agent: int | None = None) -> str:
+def fly_message(fly: int, day: str, trades: int, root: str, wallets: list[str] | None = None, agent: int | None = None,
+                resolutions: list[dict] | None = None) -> str:
     """The exact text a Trader Fly's key signs for a day: version 2 with its wallet set; version 4 with its ERC-8004
-    agent too (chain, registry and agent id signed, review 12-12)."""
+    agent too (chain, registry and agent id signed, review 12-12); version 5 adds resolutions."""
+    rs = resolution_list(resolutions, day) if resolutions else None
+    if rs and (agent is None or not wallets):
+        raise ValueError("v5 fly resolutions require an agent and the signed wallet set")
     if agent is not None and wallets:
-        m = {"v": 4, "kind": "fly.ai trade log", "fly": int(fly), "chain": CHAIN_ID, "registry": IDENTITY_REGISTRY, "agent": int(agent), "day": day}
+        m = {"v": 5 if rs else 4, "kind": "fly.ai trade log", "fly": int(fly), "chain": CHAIN_ID, "registry": IDENTITY_REGISTRY, "agent": int(agent), "day": day}
     else:
         m = {"v": 2 if wallets else 1, "kind": "fly.ai trade log", "fly": int(fly), "day": day}
     if wallets:
         m["wallets"] = wallet_set_hash(wallets)
+        if rs:
+            m["resolves"] = resolutions_hash(rs)
     m.update({"trades": trades, "root": root})
     return json.dumps(m, separators=(",", ":"), ensure_ascii=False)
 
@@ -388,7 +394,7 @@ def check_log(log: dict, rpc: str = RPC, on_chain: bool = True, server: str = SE
         rs = resolution_list(log.get("resolutions"), log["day"]) if v3 else None
     except Exception:
         rs = None
-    canonical = None if (v2 and not sw) or (v3 and not rs) or (ident and fa is None) or (is_fly and mv == 5) else (fly_message(log["fly"], log["day"], n, log["root"], sw, fa) if is_fly
+    canonical = None if (v2 and not sw) or (v3 and not rs) or (ident and fa is None) else (fly_message(log["fly"], log["day"], n, log["root"], sw, fa, rs) if is_fly
                                                                    else day_message(log["agent"], log["day"], n, log["root"], sw, rs))
     who = (f"fly #{log['fly']}" + (f" (ERC-8004 agent {fa})" if fa is not None else "")) if is_fly else f"agent {log['agent']}"
     ws_text = f", {len(sw)} wallets" if sw else ""

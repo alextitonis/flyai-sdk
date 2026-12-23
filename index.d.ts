@@ -37,7 +37,7 @@ export interface PublishedLog extends SignedDay { fly?: number; agent?: number; 
   completeness?: { missing: number; examples: string[]; checked_transfers: number } | null; bitcoin: { status: string; height: number | null; ots: string; file: string } | null; anchor: unknown }
 export interface Check { id: string; ok: boolean | null; detail: string; separate?: boolean }
 /** Version 4 when `agent` is given with `wallets`: the fly's ERC-8004 chain, registry and agent id are signed too. */
-export declare function flyMessage(fly: number, day: string, trades: number, root: string, wallets?: string[] | null, agent?: number | null): string;
+export declare function flyMessage(fly: number, day: string, trades: number, root: string, wallets?: string[] | null, agent?: number | null, resolutions?: Resolution[] | null): string;
 /** An ERC-8004 agent's registration URI and owner (lowercase), read from the Identity Registry. */
 export declare function agentRecord(agent: number, rpc?: string): Promise<{ uri: string; owner: string }>;
 export declare function fetchLog(q: { fly?: number; agent?: number; day: string | Date; server?: string }): Promise<PublishedLog>;

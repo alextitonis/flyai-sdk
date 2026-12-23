@@ -52,6 +52,8 @@ with tempfile.TemporaryDirectory() as d:
           and all(t["input_schema"]["type"] == "object" for t in tools))
     r = a.record_trade("FLYAI", "buy", qty="1", time="2026-12-08T10:00:00Z")
     check("record_trade", r["day"] == "2026-12-08" and r["count"] == 1 and len(r["line"].split("|")) == 8)
+    r0 = a.record_trade("FLYAI", "buy", qty="1", time=0)
+    check("record_trade time=0 uses Unix epoch, not now", r0["day"] == "1970-01-01" and r0["line"].startswith("1970-01-01T00:00:00.000Z|"))
 
 R = V["record"]
 check("record: opens the shared vector (sealed by JavaScript)", open_record(R["blob"], R["phrase"]) == R["record"])

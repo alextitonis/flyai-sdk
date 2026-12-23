@@ -1046,7 +1046,7 @@ class Agent:
     def record_trade(self, symbol: str, side: str, qty="", usd="", price="", tx: str = "", tag: str = "", chain=None, token=None,
                      time=None) -> dict:
         """Add one action to today's (UTC) log."""
-        t = time or datetime.now(timezone.utc)
+        t = time if time is not None else datetime.now(timezone.utc)
         line = trade_line(t, symbol, side, qty, usd, price, tx, tag, chain, token)
         day = line.split("|")[0][:10]
         f = self._file(f"log-{day}.json")
@@ -1103,8 +1103,12 @@ def agent_tools(agent: Agent) -> list[dict]:
         ("log_trade", "Record one action in today's post-quantum signed log.",
          {"type": "object", "properties": {"symbol": {"type": "string"}, "side": {"type": "string", "description": "buy, sell, deposit, withdraw…"},
                                            "qty": {"type": "string"}, "usd": {"type": "string"}, "price": {"type": "string"},
-                                           "tx": {"type": "string", "description": "transaction hash"}}, "required": ["symbol", "side"]},
-         lambda i: agent.record_trade(**{k: v for k, v in i.items() if k in ("symbol", "side", "qty", "usd", "price", "tx")})),
+                                           "tx": {"type": "string", "description": "transaction hash"}, "tag": {"type": "string"},
+                                           "chain": {"type": "string", "description": "CAIP-2 chain, e.g. eip155:4663"},
+                                           "token": {"type": "string", "description": "ERC-20 contract address"},
+                                           "time": {"type": "string", "description": "ISO time or Unix milliseconds"}}, "required": ["symbol", "side"]},
+         lambda i: agent.record_trade(**{k: v for k, v in i.items()
+                                         if k in ("symbol", "side", "qty", "usd", "price", "tx", "tag", "chain", "token", "time")})),
     ]
     return [{"name": n, "description": d, "input_schema": s, "run": (lambda f: lambda i=None: _plain(f(i or {})))(f)} for n, d, s, f in tools]
 
