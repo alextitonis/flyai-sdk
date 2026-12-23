@@ -983,7 +983,9 @@ export function agentTools(agent) {
       input_schema: { type: "object", properties: {} }, run: () => agent.resendPending() },
     { name: "log_trade", description: "Record one action in today's post-quantum signed log.",
       input_schema: { type: "object", properties: { symbol: { type: "string" }, side: { type: "string", description: "buy, sell, deposit, withdraw…" },
-        qty: { type: "string" }, usd: { type: "string" }, price: { type: "string" }, tx: { type: "string", description: "transaction hash" } }, required: ["symbol", "side"] },
+        qty: { type: "string" }, usd: { type: "string" }, price: { type: "string" }, tx: { type: "string", description: "transaction hash" },
+        tag: { type: "string" }, chain: { type: "string", description: "CAIP-2 chain, e.g. eip155:4663" },
+        token: { type: "string", description: "ERC-20 contract address" }, time: { type: "string", description: "ISO time or Unix milliseconds" } }, required: ["symbol", "side"] },
       run: (t) => agent.recordTrade(t) },
   ];
   return tools.map((t) => ({ ...t, run: async (input = {}) => plain(await t.run(input)) }));

@@ -108,5 +108,24 @@ check("pq-leaf-v2 leaf matches the vector", attestationLeaf(v.message, v.signatu
     check("v4 on chain: the same agent claimed by another fly fails identity", (await id(wrong))?.ok === false);
   }
 }
+{
+  // version 5 combines the fly's ERC-8004 identity with wallet resolutions.
+  const W = ["0x9906993c5be8639105fc513cea7f6ca84dd54a40"];
+  const RR = [{ day: "2026-12-02", wallet: "0x9906993c5be8639105fc513cea7f6ca84dd54a40", as: "adopt" }];
+  const m5 = flyMessage(483, v.day, lines.length, v.root, W, 20801, RR);
+  check("v5: fly identity and resolutions are canonical",
+    JSON.parse(m5).v === 5 && JSON.parse(m5).resolves === resolutionsHash(RR)
+      && JSON.parse(m5).agent === 20801);
+  const { ml_dsa65 } = await import("@noble/post-quantum/ml-dsa.js");
+  const kk = ml_dsa65.keygen(new Uint8Array(32).fill(8));
+  const h = (b) => "0x" + Buffer.from(b).toString("hex");
+  const log5 = { fly: 483, fly_agent: 20801, day: v.day, public_key: h(kk.publicKey), trades: lines, root: v.root, message: m5,
+    signature: h(ml_dsa65.sign(new TextEncoder().encode(m5), kk.secretKey)), signed_wallets: W, resolutions: RR, validation: { status: "valid" } };
+  const ids5 = (await checkLog(log5, { onChain: false })).checks.filter((c) => c.ok === false).map((c) => c.id).join(",");
+  check("v5: checkLog passes it offline", ids5 === "");
+  check("v5: empty resolutions produce v4, missing identity is refused",
+    JSON.parse(flyMessage(483, v.day, lines.length, v.root, W, 20801, [])).v === 4
+      && (() => { try { flyMessage(483, v.day, lines.length, v.root, W, null, RR); return false; } catch { return true; } })());
+}
 console.log(failed ? `${failed} FAILED` : "all ok");
 process.exit(failed ? 1 : 0);

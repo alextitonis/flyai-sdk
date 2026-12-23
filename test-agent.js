@@ -34,6 +34,9 @@ check("too many decimals is refused", threw);
 check("format", (await agent.format(agent.token("USDG"), 1_500_000n)) === "1.5");
 const tools = agentTools(agent);
 check("tools", tools.length === 8 && tools.every((t) => t.name && t.description && t.input_schema?.type === "object" && typeof t.run === "function"), tools.map((t) => t.name).join(","));
+const logTradeTool = tools.find((t) => t.name === "log_trade");
+const epochTrade = await logTradeTool.run({ symbol: "FLYAI", side: "buy", qty: "1", time: 0 });
+check("record trade tool: time=0 is Unix epoch, not now", epochTrade.day === "1970-01-01" && epochTrade.line.startsWith("1970-01-01T00:00:00.000Z|"));
 
 // the signing record: sealed with the 24 words, opened only with them; the backup message, signed like viem does
 const R = V.record;

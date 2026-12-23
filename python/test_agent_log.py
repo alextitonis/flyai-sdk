@@ -205,8 +205,40 @@ def test_v4_fly_identity():
     print("ok   v4: fly identity signed, same text as JavaScript, checked offline" + (" and on chain" if os.environ.get("ONCHAIN") else ""))
 
 
+def test_v5_fly_identity_and_resolutions():
+    import json, os, subprocess
+    from dilithium_py.ml_dsa import ML_DSA_65
+    w = ["0x9906993c5be8639105fc513cea7f6ca84dd54a40"]
+    rr = [{"day": "2026-12-12", "wallet": w[0], "as": "adopt"}]
+    root = "0x" + "ab" * 32
+    m5 = fly_message(483, "2026-12-13", 2, root, w, 20801, rr)
+    parsed = json.loads(m5)
+    assert parsed["v"] == 5 and parsed["agent"] == 20801
+    assert parsed["resolves"] == resolutions_hash(rr)
+    js = subprocess.run(["node", "-e", f"import('./index.js').then(m => process.stdout.write(m.flyMessage(483, '2026-12-13', 2, '{root}', {json.dumps(w)}, 20801, {json.dumps(rr)})))"],
+                        capture_output=True, text=True, cwd=os.path.join(os.path.dirname(__file__), "..")).stdout
+    assert js == m5, (js, m5)
+    pk, sk = ML_DSA_65.key_derive(bytes([8]) * 32)
+    lines = ["a", "b"]
+    r = merkle_root(lines)
+    m5 = fly_message(483, "2026-12-13", 2, r, w, 20801, rr)
+    log = {"fly": 483, "fly_agent": 20801, "day": "2026-12-13", "public_key": "0x" + pk.hex(), "trades": lines, "root": r, "message": m5,
+           "signature": "0x" + ML_DSA_65.sign(sk, m5.encode(), deterministic=True).hex(), "signed_wallets": w, "resolutions": rr,
+           "validation": {"status": "valid"}}
+    fails = [c["id"] for c in check_log(log, on_chain=False)["checks"] if c["ok"] is False]
+    assert fails == [], fails
+    assert json.loads(fly_message(483, "2026-12-13", 2, root, w, 20801, []))["v"] == 4
+    try:
+        fly_message(483, "2026-12-13", 2, root, w, None, rr)
+        raise AssertionError("v5 resolutions without identity were accepted")
+    except ValueError:
+        pass
+    print("ok   v5: fly identity and resolutions signed, same text as JavaScript")
+
+
 if __name__ == "__main__":
     test_v4_fly_identity()
+    test_v5_fly_identity_and_resolutions()
     test_vector()
     test_sign_and_tamper()
     test_check_log()

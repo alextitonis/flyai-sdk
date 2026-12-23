@@ -181,10 +181,14 @@ export const RPC = "https://rpc.mainnet.chain.robinhood.com";
  * The exact text a Trader Fly's key signs for a day: version 2 with its wallet set; version 4 with its ERC-8004 agent too
  * (chain, registry and agent id signed, review 12-12: the post-quantum signature binds the log to the identity).
  */
-export const flyMessage = (fly, day, trades, root, wallets = null, agent = null) => agent != null && wallets
-  ? JSON.stringify({ v: 4, kind: "fly.ai trade log", fly: Number(fly), chain: CHAIN_ID, registry: IDENTITY_REGISTRY, agent: Number(agent), day,
-      wallets: walletSetHash(wallets), trades, root })
-  : JSON.stringify({ v: wallets ? 2 : 1, kind: "fly.ai trade log", fly: Number(fly), day, ...(wallets ? { wallets: walletSetHash(wallets) } : {}), trades, root });
+export const flyMessage = (fly, day, trades, root, wallets = null, agent = null, resolutions = null) => {
+  const rs = resolutions?.length ? resolutionList(resolutions, day) : null;
+  if (rs && (agent == null || !wallets)) throw new Error("v5 fly resolutions require an agent and the signed wallet set");
+  return agent != null && wallets
+    ? JSON.stringify({ v: rs ? 5 : 4, kind: "fly.ai trade log", fly: Number(fly), chain: CHAIN_ID, registry: IDENTITY_REGISTRY, agent: Number(agent), day,
+        wallets: walletSetHash(wallets), ...(rs ? { resolves: resolutionsHash(rs) } : {}), trades, root })
+    : JSON.stringify({ v: wallets ? 2 : 1, kind: "fly.ai trade log", fly: Number(fly), day, ...(wallets ? { wallets: walletSetHash(wallets) } : {}), trades, root });
+};
 
 async function ethCall(to, data, rpc) {
   const r = await fetch(rpc, { method: "POST", headers: { "content-type": "application/json" },
@@ -247,8 +251,8 @@ export async function checkLog(log, { rpc = RPC, onChain = true, server = SERVER
   // version 3 also signs resolutions of earlier days' unsigned wallets (the log carries them in signing order)
   let rs = null;
   try { rs = v3 ? resolutionList(log.resolutions, log.day) : null; } catch { rs = null; }
-  const canonical = (v2 && !sw) || (v3 && !rs) || (ident && fa == null) || (isFly && mv === 5) ? null
-    : isFly ? flyMessage(log.fly, log.day, log.trades.length, log.root, sw, fa) : dayMessage(log.agent, log.day, log.trades.length, log.root, sw, rs);
+  const canonical = (v2 && !sw) || (v3 && !rs) || (ident && fa == null) ? null
+    : isFly ? flyMessage(log.fly, log.day, log.trades.length, log.root, sw, fa, rs) : dayMessage(log.agent, log.day, log.trades.length, log.root, sw, rs);
   add("message", log.message === canonical, log.message === canonical
     ? `signed text names ${isFly ? `fly #${log.fly}${fa != null ? ` (ERC-8004 agent ${fa})` : ""}` : `agent ${log.agent}`}, ${log.day}, ${log.trades.length} trades${sw ? `, ${sw.length} wallets` : ""} and the root`
     : v2 && !sw ? "a version 2 message needs its signed wallet set" : "the signed text doesn't match this log's id, day, count or root");
